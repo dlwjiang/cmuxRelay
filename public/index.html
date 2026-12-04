@@ -171,7 +171,20 @@
       <section id="surface-view" class="view hidden">
         <header class="topbar topbar-detail">
           <button id="back-btn" class="back-btn" type="button" aria-label="Back to team">
-            <span class="back-chevron" aria-hidden="true">‹</span>
+            <svg
+              class="back-chevron"
+              viewBox="0 0 10 16"
+              width="8"
+              height="13"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M8 2L2 8l6 6" />
+            </svg>
             <span>Team</span>
           </button>
           <div class="detail-title-wrap">
@@ -239,7 +252,21 @@
               disabled
             ></textarea>
             <button id="send-btn" class="send-btn" type="submit" aria-label="Send message" disabled>
-              <span aria-hidden="true">↑</span>
+              <svg
+                class="send-icon"
+                viewBox="0 0 16 16"
+                width="15"
+                height="15"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2.2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M8 13V3" />
+                <path d="M3.5 7.5L8 3l4.5 4.5" />
+              </svg>
             </button>
           </form>
         </footer>

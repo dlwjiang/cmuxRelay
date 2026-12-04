@@ -6,5 +6,6 @@ node_modules/
 macos/build/
 docs/concepts/
 docs/UI_DIRECTION.md
+docs/ASTRA_AUDIT.md
 macos/AppIcon-preview.png
 macos/relay-icon-master.png
