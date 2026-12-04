@@ -8,6 +8,22 @@ const THEME_COLORS = {
 
 const HIGHLIGHT_CACHE_MAX = 1500;
 const highlightLineCache = new Map();
+const SURFACE_SCREEN_CACHE_MAX = 24;
+const surfaceScreenCache = new Map();
+
+const TERMINAL_LOADING_QUIPS = [
+  'Tuning into the PTY…',
+  'Checking what the agent is cooking…',
+  'Unrolling the scrollback…',
+  'Peeking over the agent’s shoulder…',
+  'Eavesdropping on stdout…',
+  'Warming up the phosphor…',
+  'Fetching fresh bytes from your Mac…',
+  'Reticulating terminal splines…',
+  'Catching up with the cursor…',
+  'Syncing live thoughts…',
+];
+const LOADING_SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 const appState = {
   snapshot: null,
@@ -38,6 +54,8 @@ const appState = {
   pendingTerminalDirty: false,
   pendingTerminalFullSync: false,
   terminalRafId: null,
+  loadingQuipTimer: null,
+  loadingSpinnerTimer: null,
   draftsBySurface: new Map(),
   screenFetchedAt: null,
   pinnedBottom: true,
@@ -209,6 +227,8 @@ function handleBridgeEpoch(epoch) {
 }
 
 function showForbidden(reason) {
+  stopTerminalLoading();
+  surfaceScreenCache.clear();
   disconnectStream({ disarm: true });
   els.authOverlay.classList.add('hidden');
   els.forbiddenBanner.innerHTML = '';
@@ -222,6 +242,8 @@ function showForbidden(reason) {
 }
 
 function showAuthPrompt(message) {
+  stopTerminalLoading();
+  surfaceScreenCache.clear();
   disconnectStream({ disarm: true });
   els.forbiddenBanner.classList.add('hidden');
   if (message) {
@@ -825,7 +847,20 @@ function buildCompactRow(ws, isWorking) {
   appendSurfaceMetaParts(meta, stats);
   const chev = document.createElement('span');
   chev.className = 'chevron';
-  chev.textContent = '›';
+  chev.setAttribute('aria-hidden', 'true');
+  const chevSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  chevSvg.setAttribute('viewBox', '0 0 10 16');
+  chevSvg.setAttribute('width', '7');
+  chevSvg.setAttribute('height', '11');
+  chevSvg.setAttribute('fill', 'none');
+  chevSvg.setAttribute('stroke', 'currentColor');
+  chevSvg.setAttribute('stroke-width', '2');
+  chevSvg.setAttribute('stroke-linecap', 'round');
+  chevSvg.setAttribute('stroke-linejoin', 'round');
+  const chevPath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  chevPath.setAttribute('d', 'M2 2l6 6-6 6');
+  chevSvg.append(chevPath);
+  chev.append(chevSvg);
   meta.append(chev);
   right.append(meta);
 
@@ -1083,19 +1118,30 @@ function escapeHtml(str) {
 }
 
 const TERM_TOKEN_RULES = [
+  // Long inline box-drawing runs collapsed into a sleek short hairline tick
+  { cls: 'tk-inline-rule', pattern: '[─━═]{6,}' },
   // Box-drawing / TUI chrome borders
   { cls: 'tk-chrome', pattern: '[─━│┃┌┐└┘├┤┬┴┼╭╮╰╯═║╔╗╚╝╠╣╦╩╬]+' },
-  // Active Braille spinners
-  { cls: 'tk-spinner', pattern: '[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]' },
+  // Active Braille spinners (full non-blank Braille block U+2801..U+28FF)
+  { cls: 'tk-spinner', pattern: '[\\u2801-\\u28FF]' },
+  // Progress / context meter blocks (e.g. ■■■■□)
+  { cls: 'tk-meter', pattern: '[■□▪▫█▓░]{3,}' },
+  // Quiet parenthetical keybind hints (e.g. (ctrl+o to expand), (esc to interrupt))
+  {
+    cls: 'tk-hint',
+    pattern: '\\((?:ctrl\\+[a-z]|esc|tab|enter|shift\\+[a-z]+)\\s+to\\s+[^)\\n]{2,32}\\)',
+  },
 
   // Major AI models (most specific first)
   {
     cls: 'tk-model-neon',
-    pattern: '(?<![A-Za-z0-9_])gemini[\\s-]*4(?:\\.\\d+)?[\\s-]*neon(?![A-Za-z0-9_])',
+    pattern:
+      '(?<![A-Za-z0-9_])gemini[\\s-]*4(?:\\.\\d+)?[\\s-]*neon(?![A-Za-z0-9_])|(?<=[◆◇]\\s)neon(?![A-Za-z0-9_])',
   },
   {
     cls: 'tk-model-carbon',
-    pattern: '(?<![A-Za-z0-9_])gemini[\\s-]*4(?:\\.\\d+)?[\\s-]*carbon(?![A-Za-z0-9_])',
+    pattern:
+      '(?<![A-Za-z0-9_])gemini[\\s-]*4(?:\\.\\d+)?[\\s-]*carbon(?![A-Za-z0-9_])|(?<=[◆◇]\\s)carbon(?![A-Za-z0-9_])',
   },
   {
     cls: 'tk-model-gemini-flash',
@@ -1105,7 +1151,7 @@ const TERM_TOKEN_RULES = [
   {
     cls: 'tk-model-gemini',
     pattern:
-      '(?<![A-Za-z0-9_])(?:gemini(?:[\\s-]*\\d+(?:\\.\\d+)?)?[\\s-]*(?:ultra|pro|nano|thinking|live|preview|exp)(?:[\\s-]*(?:preview|exp|latest))?|gemini[\\s-]*\\d+(?:\\.\\d+)?|gemma[\\s-]*\\d+(?:\\.\\d+)?(?:[\\s-]*(?:it|pt|\\d+b))?|antigravity)(?![A-Za-z0-9_])',
+      '(?<![A-Za-z0-9_])(?:gemini(?:[\\s-]*\\d+(?:\\.\\d+)?)?[\\s-]*(?:hydrogen|ultra|pro|nano|thinking|live|preview|exp)(?:[\\s-]*(?:preview|exp|latest))?|gemini[\\s-]*\\d+(?:\\.\\d+)?|gemma[\\s-]*\\d+(?:\\.\\d+)?(?:[\\s-]*(?:it|pt|\\d+b))?|antigravity)(?![A-Za-z0-9_])|(?<=[◆◇]\\s)hydrogen(?![A-Za-z0-9_])',
   },
   {
     cls: 'tk-model-opus',
@@ -1212,8 +1258,8 @@ const TERM_TOKEN_RULES = [
   {
     cls: 'tk-status-err',
     pattern:
-      '[✖✗✘❌]|(?<![A-Za-z0-9_./\\\\])(?:FAIL(?:ED)?|ERROR|ERR!|FATAL|PANIC|EXCEPTION|REJECTED|(?:[A-Z][a-z]+Error|Error|Failed)(?=:))(?![A-Za-z0-9_./\\\\])',
-    exactRe: /^(?:[✖✗✘❌]|FAIL(?:ED)?|ERROR|ERR!|FATAL|PANIC|EXCEPTION|REJECTED|[A-Z][a-z]+Error|Error|Failed)$/,
+      '[✖✗✘❌]|(?<![A-Za-z0-9_./\\\\])(?:\\d+\\s+failed|FAIL(?:ED)?|ERROR|ERR!|FATAL|PANIC|EXCEPTION|REJECTED|(?:[A-Z][a-z]+Error|Error|Failed)(?=:))(?![A-Za-z0-9_./\\\\])',
+    exactRe: /^(?:[✖✗✘❌]|\d+\s+failed|FAIL(?:ED)?|ERROR|ERR!|FATAL|PANIC|EXCEPTION|REJECTED|[A-Z][a-z]+Error|Error|Failed)$/,
   },
   {
     cls: 'tk-status-warn',
@@ -1249,7 +1295,11 @@ function highlightTerminalLine(line) {
         break;
       }
     }
-    out += cls ? `<span class="${cls}">${escapeHtml(token)}</span>` : escapeHtml(token);
+    if (cls === 'tk-inline-rule') {
+      out += '<span class="tk-inline-rule" aria-hidden="true"></span>';
+    } else {
+      out += cls ? `<span class="${cls}">${escapeHtml(token)}</span>` : escapeHtml(token);
+    }
     lastIdx = match.index + token.length;
   }
 
@@ -1259,12 +1309,148 @@ function highlightTerminalLine(line) {
   return out;
 }
 
+const TERM_RULE_LINE_RE = /^\s*[─━═\-–—_=]{6,}\s*$/;
+const TERM_PROMPT_LINE_RE = /^(\s*)([>❯])(\s+\S.*)$/;
+const TERM_HOLLOW_DOT_RE = /^(\s*(?:[└├│]\s*)?)([○◯])(\s+)(.*)$/;
+const TERM_SOLID_DOT_RE = /^(\s*(?:[└├│]\s*)?)([●•⏺])(\s+)(.*)$/;
+const TERM_SPINNER_LINE_RE = /^(\s*)([\u2801-\u28FF])(\s+)(.*)$/;
+const TERM_DIAMOND_LINE_RE = /^(\s*)([◆◇])(\s+)(.*)$/;
+const TERM_COLLAPSED_META_RE = /^\s*(?:…|\.\.\.)\s*\d+\s+more\b/i;
+
+const BULLET_VERB_CLASSIFIERS = [
+  {
+    lineClass: 'term-line-bullet term-line-act-edit',
+    dotClass: 'tk-dot-edit',
+    verbRe: /^((?:Edited|Wrote|Created|Updated|Modified|Patched|Deleted|Removed|Saved|Applied|Fixed)\b[^(\n]*?(?=\s*\(|$))/i,
+  },
+  {
+    lineClass: 'term-line-bullet term-line-act-run',
+    dotClass: 'tk-dot-run',
+    verbRe: /^((?:Ran|Running|Bash|Exec|Executed|Command|Shell|Tested|Built)\b)/i,
+  },
+  {
+    lineClass: 'term-line-bullet term-line-act-read',
+    dotClass: 'tk-dot-read',
+    verbRe: /^((?:Explored|Read|Reading|Searched|Searching|Grep|Glob|Listed|Found|Inspected|Viewed|Fetched|Checked)\b[^(\n]*?(?=\s*\(|$))/i,
+  },
+  {
+    lineClass: 'term-line-bullet term-line-act-agent',
+    dotClass: 'tk-dot-agent',
+    verbRe: /^((?:Agent|Subagent|Swarm|Task|Spawned|Delegated)\b(?:\([^)\n]{1,64}\))?)/i,
+  },
+  {
+    lineClass: 'term-line-bullet term-line-act-err',
+    dotClass: 'tk-dot-err',
+    verbRe: /^((?:Failed|Error|Aborted|Timed out)\b)/i,
+  },
+];
+
+function renderSemanticTerminalLine(line) {
+  // 1. Pure horizontal divider lines (collapse wrapped 120-col ASCII/box rules into one sleek hairline)
+  if (TERM_RULE_LINE_RE.test(line)) {
+    return {
+      lineClass: 'term-line-rule',
+      html: '<span class="term-rule" aria-hidden="true"></span>',
+    };
+  }
+
+  // 2. User prompt lines (`> ...` or `❯ ...`)
+  const promptMatch = line.match(TERM_PROMPT_LINE_RE);
+  if (promptMatch) {
+    const [, indent, caret, rest] = promptMatch;
+    return {
+      lineClass: 'term-line-prompt',
+      html: `${escapeHtml(indent)}<span class="tk-prompt-caret">${escapeHtml(caret)}</span>${highlightTerminalLine(rest)}`,
+    };
+  }
+
+  // 3. Collapsed action summary (`... 14 more actions (...) ...`)
+  if (TERM_COLLAPSED_META_RE.test(line)) {
+    return {
+      lineClass: 'term-line-meta',
+      html: highlightTerminalLine(line),
+    };
+  }
+
+  // 4. Hollow dot lines (`○ Thought for ...` or pending checklist steps `  ○ ...`)
+  const hollowMatch = line.match(TERM_HOLLOW_DOT_RE);
+  if (hollowMatch) {
+    const [, prefix, dot, space, body] = hollowMatch;
+    const isThought = /^(?:Thought\b|Thinking\b|Reasoned\b)/i.test(body);
+    const prefixHtml = prefix ? highlightTerminalLine(prefix) : '';
+    if (isThought) {
+      const headMatch = body.match(/^((?:Thought|Thinking|Reasoned)(?:\s+for\s+[\w\s.]+?)?)(?=\s*\(|$)/i);
+      const bodyHtml = headMatch
+        ? `<span class="tk-thought-head">${escapeHtml(headMatch[1])}</span>${highlightTerminalLine(body.slice(headMatch[1].length))}`
+        : highlightTerminalLine(body);
+      return {
+        lineClass: 'term-line-thought',
+        html: `${prefixHtml}<span class="tk-dot tk-dot-thought">${escapeHtml(dot)}</span>${escapeHtml(space)}${bodyHtml}`,
+      };
+    }
+    return {
+      lineClass: 'term-line-step-pending',
+      html: `${prefixHtml}<span class="tk-dot tk-dot-pending">${escapeHtml(dot)}</span>${escapeHtml(space)}${highlightTerminalLine(body)}`,
+    };
+  }
+
+  // 5. Solid dot lines (`● Explored ...`, `● Ran ...`, `● Edited ...`, `● Agent(...)`, or completed steps `└ ● ...`)
+  const solidMatch = line.match(TERM_SOLID_DOT_RE);
+  if (solidMatch) {
+    const [, prefix, dot, space, body] = solidMatch;
+    const prefixHtml = prefix ? highlightTerminalLine(prefix) : '';
+    for (const c of BULLET_VERB_CLASSIFIERS) {
+      const vm = body.match(c.verbRe);
+      if (vm) {
+        const verb = vm[1];
+        const tail = body.slice(verb.length);
+        return {
+          lineClass: c.lineClass,
+          html: `${prefixHtml}<span class="tk-dot ${c.dotClass}">${escapeHtml(dot)}</span>${escapeHtml(space)}<span class="tk-act-verb">${highlightTerminalLine(verb)}</span>${highlightTerminalLine(tail)}`,
+        };
+      }
+    }
+    const isIndentedStep = prefix.length > 0;
+    return {
+      lineClass: isIndentedStep ? 'term-line-step-done' : 'term-line-bullet term-line-act-default',
+      html: `${prefixHtml}<span class="tk-dot ${isIndentedStep ? 'tk-dot-edit' : 'tk-dot-default'}">${escapeHtml(dot)}</span>${escapeHtml(space)}${highlightTerminalLine(body)}`,
+    };
+  }
+
+  // 6. Active spinner / step progress lines (`⢸ 0/5 steps · Editing files...`)
+  const spinnerMatch = line.match(TERM_SPINNER_LINE_RE);
+  if (spinnerMatch) {
+    const [, indent, spin, space, body] = spinnerMatch;
+    const stepMatch = body.match(/^(\d+\/\d+\s+steps\b)/i);
+    const bodyHtml = stepMatch
+      ? `<span class="tk-step-ratio">${escapeHtml(stepMatch[1])}</span>${highlightTerminalLine(body.slice(stepMatch[1].length))}`
+      : highlightTerminalLine(body);
+    return {
+      lineClass: 'term-line-progress',
+      html: `${escapeHtml(indent)}<span class="tk-spinner">${escapeHtml(spin)}</span>${escapeHtml(space)}${bodyHtml}`,
+    };
+  }
+
+  // 7. Diamond status bar line (`◆ Neon  ■■■■□  auto  /model`)
+  const diamondMatch = line.match(TERM_DIAMOND_LINE_RE);
+  if (diamondMatch) {
+    const [, indent, diamond, space, body] = diamondMatch;
+    return {
+      lineClass: 'term-line-status',
+      html: `${escapeHtml(indent)}<span class="tk-diamond">${escapeHtml(diamond)}</span>${escapeHtml(space)}${highlightTerminalLine(`${diamond}${space}${body}`).slice(escapeHtml(diamond).length + escapeHtml(space).length)}`,
+    };
+  }
+
+  return { lineClass: '', html: highlightTerminalLine(line) };
+}
+
 function renderSingleTerminalLine(line, inDiffHunk) {
   const key = `${inDiffHunk ? '1' : '0'}\0${line}`;
   const cached = highlightLineCache.get(key);
   if (cached) return cached;
 
   let html;
+  let lineClass = '';
   let nextInDiff = inDiffHunk;
   if (/^@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@/.test(line)) {
     nextInDiff = true;
@@ -1281,13 +1467,17 @@ function renderSingleTerminalLine(line, inDiffHunk) {
       if (line === '' || /^[❯>$│╭╰┌└─━]/.test(line)) {
         nextInDiff = false;
       }
-      html = highlightTerminalLine(line);
+      const sem = renderSemanticTerminalLine(line);
+      lineClass = sem.lineClass;
+      html = sem.html;
     }
   } else {
-    html = highlightTerminalLine(line);
+    const sem = renderSemanticTerminalLine(line);
+    lineClass = sem.lineClass;
+    html = sem.html;
   }
 
-  const entry = { html, nextInDiff };
+  const entry = { html, lineClass, nextInDiff };
   if (highlightLineCache.size >= HIGHLIGHT_CACHE_MAX) {
     const oldest = highlightLineCache.keys().next().value;
     if (oldest !== undefined) highlightLineCache.delete(oldest);
@@ -1296,16 +1486,97 @@ function renderSingleTerminalLine(line, inDiffHunk) {
   return entry;
 }
 
-function createTerminalLineNode(html) {
+function createTerminalLineNode(rendered) {
   const div = document.createElement('div');
-  div.className = 'term-line';
-  if (html) {
-    div.innerHTML = html;
+  div.className = rendered.lineClass ? `term-line ${rendered.lineClass}` : 'term-line';
+  if (rendered.html) {
+    div.innerHTML = rendered.html;
   }
   return div;
 }
 
+function stopTerminalLoading() {
+  if (appState.loadingQuipTimer !== null) {
+    clearInterval(appState.loadingQuipTimer);
+    appState.loadingQuipTimer = null;
+  }
+  if (appState.loadingSpinnerTimer !== null) {
+    clearInterval(appState.loadingSpinnerTimer);
+    appState.loadingSpinnerTimer = null;
+  }
+}
+
+function showTerminalLoading(contextLabel) {
+  resetTerminalDom('');
+  const wrap = document.createElement('div');
+  wrap.className = 'term-loading';
+
+  const row = document.createElement('div');
+  row.className = 'term-loading-row';
+
+  const spinner = document.createElement('span');
+  spinner.className = 'term-loading-spinner';
+  spinner.setAttribute('aria-hidden', 'true');
+  let spinIdx = 0;
+  spinner.textContent = LOADING_SPINNER_FRAMES[0];
+
+  let quipIdx = Math.floor(Math.random() * TERMINAL_LOADING_QUIPS.length);
+  const msg = document.createElement('span');
+  msg.className = 'term-loading-msg';
+  msg.textContent = TERMINAL_LOADING_QUIPS[quipIdx];
+
+  row.append(spinner, msg);
+  wrap.append(row);
+
+  if (contextLabel) {
+    const sub = document.createElement('div');
+    sub.className = 'term-loading-sub';
+    sub.textContent = contextLabel;
+    wrap.append(sub);
+  }
+
+  const skel = document.createElement('div');
+  skel.className = 'term-loading-skeleton';
+  skel.setAttribute('aria-hidden', 'true');
+  for (const w of ['72%', '90%', '54%']) {
+    const bar = document.createElement('span');
+    bar.className = 'term-loading-bar';
+    bar.style.width = w;
+    skel.append(bar);
+  }
+  wrap.append(skel);
+
+  els.terminalOutput.replaceChildren(wrap);
+
+  appState.loadingSpinnerTimer = setInterval(() => {
+    spinIdx = (spinIdx + 1) % LOADING_SPINNER_FRAMES.length;
+    spinner.textContent = LOADING_SPINNER_FRAMES[spinIdx];
+  }, 90);
+
+  appState.loadingQuipTimer = setInterval(() => {
+    quipIdx = (quipIdx + 1) % TERMINAL_LOADING_QUIPS.length;
+    msg.classList.add('is-swapping');
+    setTimeout(() => {
+      if (!appState.terminalShowingPlaceholder) return;
+      msg.textContent = TERMINAL_LOADING_QUIPS[quipIdx];
+      msg.classList.remove('is-swapping');
+    }, 160);
+  }, 1550);
+}
+
+function cacheSurfaceLines(surfaceKey, lines) {
+  if (!surfaceKey || !Array.isArray(lines) || lines.length === 0) return;
+  if (surfaceScreenCache.has(surfaceKey)) {
+    surfaceScreenCache.delete(surfaceKey);
+  } else if (surfaceScreenCache.size >= SURFACE_SCREEN_CACHE_MAX) {
+    const oldest = surfaceScreenCache.keys().next().value;
+    if (oldest !== undefined) surfaceScreenCache.delete(oldest);
+  }
+  surfaceScreenCache.set(surfaceKey, lines.slice());
+}
+
 function resetTerminalDom(placeholderText) {
+  stopTerminalLoading();
   if (appState.terminalRafId !== null) {
     cancelAnimationFrame(appState.terminalRafId);
     appState.terminalRafId = null;
@@ -1322,6 +1593,7 @@ function resetTerminalDom(placeholderText) {
 
 function applyDomSpliceOp(op) {
   if (appState.terminalShowingPlaceholder) {
+    stopTerminalLoading();
     els.terminalOutput.textContent = '';
     appState.terminalShowingPlaceholder = false;
     appState.terminalLineMeta = [];
@@ -1356,7 +1628,7 @@ function applyDomSpliceOp(op) {
     const rendered = renderSingleTerminalLine(insertLines[i], inDiff);
     newMeta[i] = { inDiffIn: inDiff, inDiffOut: rendered.nextInDiff };
     inDiff = rendered.nextInDiff;
-    frag.append(createTerminalLineNode(rendered.html));
+    frag.append(createTerminalLineNode(rendered));
   }
 
   const anchor = els.terminalOutput.childNodes[start] || null;
@@ -1374,6 +1646,7 @@ function applyDomSpliceOp(op) {
     inDiff = rendered.nextInDiff;
     const node = els.terminalOutput.childNodes[idx];
     if (node) {
+      node.className = rendered.lineClass ? `term-line ${rendered.lineClass}` : 'term-line';
       node.innerHTML = rendered.html;
     }
     idx++;
@@ -1381,6 +1654,7 @@ function applyDomSpliceOp(op) {
 }
 
 function rebuildAllTerminalDom() {
+  stopTerminalLoading();
   const lines = appState.terminalLines;
   if (lines.length === 0 || (lines.length === 1 && lines[0] === '')) {
     appState.terminalShowingPlaceholder = true;
@@ -1398,7 +1672,7 @@ function rebuildAllTerminalDom() {
     const rendered = renderSingleTerminalLine(lines[i], inDiff);
     meta[i] = { inDiffIn: inDiff, inDiffOut: rendered.nextInDiff };
     inDiff = rendered.nextInDiff;
-    frag.append(createTerminalLineNode(rendered.html));
+    frag.append(createTerminalLineNode(rendered));
   }
   appState.terminalLineMeta = meta;
   appState.renderedTerminalLines = lines.slice();
@@ -1516,6 +1790,7 @@ function renderScreen(screen) {
   const nextLines = nextText ? nextText.split('\n') : [];
   appState.screenText = nextText;
   appState.terminalLines = nextLines;
+  cacheSurfaceLines(confirmKey, nextLines);
 
   if (nextLines.length === 0) {
     appState.pendingTerminalFullSync = true;
@@ -1599,7 +1874,9 @@ function renderScreenDelta(delta) {
 
   appState.lastScreenRev = delta.rev;
   appState.screenFetchedAt = delta.fetchedAt || new Date().toISOString();
-  appState.screenConfirmedFor = getCanonicalSurfaceKey(delta.surfaceRef, appState.selectedWorkspace);
+  const confirmKey = getCanonicalSurfaceKey(delta.surfaceRef, appState.selectedWorkspace);
+  appState.screenConfirmedFor = confirmKey;
+  cacheSurfaceLines(confirmKey, appState.terminalLines);
   appState.pendingTerminalDirty = true;
   scheduleTerminalCommit();
 }
@@ -1836,7 +2113,27 @@ function openSurface(workspaceRef, surfaceRef) {
 
   els.deckView.classList.add('hidden');
   els.surfaceView.classList.remove('hidden');
-  resetTerminalDom('Loading terminal…');
+
+  const cacheKey = getCanonicalSurfaceKey(surfaceRef, workspaceRef);
+  const cachedLines = cacheKey ? surfaceScreenCache.get(cacheKey) : null;
+  if (cachedLines && cachedLines.length > 0) {
+    stopTerminalLoading();
+    if (appState.terminalRafId !== null) {
+      cancelAnimationFrame(appState.terminalRafId);
+      appState.terminalRafId = null;
+    }
+    appState.terminalLines = cachedLines.slice();
+    appState.screenText = cachedLines.join('\n');
+    appState.pendingTerminalDirty = false;
+    appState.pendingTerminalFullSync = false;
+    rebuildAllTerminalDom();
+    els.terminalScroll.scrollTop = els.terminalScroll.scrollHeight;
+  } else {
+    const ws = getSelectedWorkspaceObj();
+    const surf = getSelectedSurfaceObj();
+    const label = [ws?.title, surf?.title].filter(Boolean).join(' · ');
+    showTerminalLoading(label);
+  }
   restoreDraftForSelectedSurface();
   renderSurfaceHeader();
   syncControlLockState();
@@ -1866,6 +2163,7 @@ function dismissKeyboard() {
 }
 
 function closeSurfaceView() {
+  stopTerminalLoading();
   saveCurrentDraft();
   dismissKeyboard();
   appState.selectionGen++;
@@ -2101,8 +2399,8 @@ function autoResizeTextarea() {
       els.promptInput.style.height = '';
       return;
     }
-    els.promptInput.style.height = 'auto';
-    els.promptInput.style.height = `${Math.min(els.promptInput.scrollHeight, 108)}px`;
+    els.promptInput.style.height = '30px';
+    els.promptInput.style.height = `${Math.max(30, Math.min(els.promptInput.scrollHeight, 112))}px`;
   });
 }
 
