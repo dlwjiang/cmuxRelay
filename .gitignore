@@ -1,0 +1,10 @@
+node_modules/
+.DS_Store
+.env
+.env.local
+*.log
+macos/build/
+docs/concepts/
+docs/UI_DIRECTION.md
+macos/AppIcon-preview.png
+macos/relay-icon-master.png

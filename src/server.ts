@@ -1,0 +1,2204 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import {
+  AUTH_COOKIE_NAME,
+  SessionStore,
+  buildClearSessionCookie,
+  buildSessionCookie,
+  checkAuth,
+  checkTailscaleAllowlist,
+  isDirectLocalManagementBearer,
+  isDirectLocalRequest,
+  isHostAllowed,
+  isOriginAllowed,
+  parseCookies,
+  safeTokenEquals,
+} from './auth.ts';
+import { classifySurfaceRole, detectTerminalActivity, hashActivityTail } from './activity.ts';
+import { extractAgentBrief } from './brief.ts';
+import { CaffeinateController } from './caffeinate.ts';
+import { computeStateRevision, normalizeAgentState } from './cmux.ts';
+import type { AppConfig } from './config.ts';
+import { disposeGitProcesses, getGitDiff } from './git.ts';
+import { sharedProcessLimiter } from './limiter.ts';
+import { computeScreenDelta } from './screen-delta.ts';
+import {
+  AmbiguousMutationError,
+  type AgentActivityState,
+  type AgentBrief,
+  type CmuxClient,
+  type ScreenSnapshot,
+  type StateSnapshot,
+} from './types.ts';
+
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+};
+
+const COMPRESSIBLE_EXTS = new Set(['.html', '.js', '.css', '.json', '.webmanifest', '.svg']);
+
+const STATIC_ALLOWLIST = new Set([
+  '/index.html',
+  '/app.js',
+  '/styles.css',
+  '/sw.js',
+  '/manifest.webmanifest',
+  '/icon.svg',
+  '/apple-touch-icon.png',
+  '/icon-512.png',
+]);
+
+const MAX_BODY_BYTES = 256 * 1024;
+const STATE_CACHE_TTL_MS = 5000;
+const MIN_STATE_REFRESH_MS = 750;
+const MAX_SSE_BUFFER_BYTES = 1024 * 1024;
+const MAX_SSE_STALL_MS = 10_000;
+const IDLE_POLLS_BEFORE_BACKOFF = 5;
+const SHUTDOWN_DEADLINE_MS = 2000;
+const SURFACE_PROBE_TTL_MS = 3000;
+const SURFACE_PROBE_FAILURE_BACKOFF_MS = 15_000;
+const SURFACE_RECENT_CHANGE_MS = 8000;
+const MAX_PROBED_AGENT_SURFACES = 12;
+const SURFACE_PROBE_CONCURRENCY = 4;
+const DEFAULT_STALE_STATUS_CLEAR_MS = 30_000;
+const STALE_STATUS_CLEAR_COOLDOWN_MS = 60_000;
+const POST_WRITE_BURST_DELAYS_MS = [40, 110, 260];
+const MAX_BRIEF_CACHE_ENTRIES = 64;
+
+interface SseClient {
+  id: number;
+  clientId: string;
+  res: http.ServerResponse;
+  identity: string;
+  sessionId?: string;
+  workspace?: string;
+  surface?: string;
+  lines: number;
+  selectionGen: number;
+  wantBrief: boolean;
+  wantDelta: boolean;
+  wantCmuxEvents: boolean;
+  lastStateRevision?: string;
+  lastScreenSurface?: string;
+  lastScreenHash?: string;
+  lastScreenRev: number;
+  lastScreenLines?: string[];
+  draining: boolean;
+  stalledSince: number | null;
+  pendingStateFrame?: string;
+  pendingScreen?:
+    | {
+        kind: 'screen';
+        frame: string;
+        meta: {
+          surfaceRef: string;
+          hash: string;
+          rev: number;
+          lines: string[];
+        };
+      }
+    | {
+        kind: 'error';
+        frame: string;
+        surfaceRef: string;
+      };
+  pendingEvents: string[];
+}
+
+interface ScreenReadResult {
+  rev: number;
+  rawScreen: ScreenSnapshot;
+  linesArr: string[];
+}
+
+interface ScreenKeyState {
+  key: string;
+  workspace?: string;
+  surface: string;
+  lines: number;
+  inFlight?: Promise<ScreenReadResult>;
+  timer: NodeJS.Timeout | null;
+  dirtyGen: number;
+  completedGen: number;
+  burstDelays: number[];
+  lastRev: number;
+  lastHash?: string;
+  lastLines?: string[];
+  lastSnapshot?: ScreenSnapshot;
+  unchangedCount: number;
+  nextPollAt: number;
+}
+
+interface CachedStaticAsset {
+  mtimeMs: number;
+  size: number;
+  mime: string;
+  etagBase: string;
+  raw: Buffer;
+  gzip?: Buffer;
+  br?: Buffer;
+}
+
+class HttpError extends Error {
+  readonly statusCode: number;
+  constructor(statusCode: number, message: string) {
+    super(message);
+    this.statusCode = statusCode;
+  }
+}
+
+function sendJson(
+  res: http.ServerResponse,
+  status: number,
+  body: unknown,
+  extraHeaders?: Record<string, string>
+): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    ...extraHeaders,
+  });
+  res.end(payload);
+}
+
+function formatSseFrame(event: string, data: unknown): string {
+  return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+}
+
+function requireJsonContentType(req: http.IncomingMessage): void {
+  const ct = req.headers['content-type'];
+  const mediaType = typeof ct === 'string' ? ct.split(';')[0].trim().toLowerCase() : '';
+  if (mediaType !== 'application/json') {
+    throw new HttpError(415, 'Content-Type must be application/json');
+  }
+}
+
+async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > MAX_BODY_BYTES) {
+      throw new HttpError(413, 'Request body too large');
+    }
+    chunks.push(buf);
+  }
+  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  if (!raw) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new HttpError(400, 'Invalid JSON body');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new HttpError(400, 'Expected JSON object body');
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function asNonEmptyString(val: unknown): string | undefined {
+  return typeof val === 'string' && val.trim().length > 0 ? val.trim() : undefined;
+}
+
+function negotiateEncoding(
+  acceptEncodingHeader: string | string[] | undefined,
+  asset: CachedStaticAsset
+): 'br' | 'gzip' | 'identity' {
+  const header = Array.isArray(acceptEncodingHeader)
+    ? acceptEncodingHeader.join(',')
+    : acceptEncodingHeader ?? '';
+  if (!header) return 'identity';
+
+  let brAllowed = false;
+  let gzipAllowed = false;
+  for (const part of header.toLowerCase().split(',')) {
+    const [rawEnc, ...params] = part.trim().split(';');
+    const enc = rawEnc.trim();
+    if (!enc) continue;
+    let q = 1;
+    for (const p of params) {
+      const [k, v] = p.trim().split('=');
+      if (k === 'q' && v !== undefined) {
+        const parsed = Number.parseFloat(v);
+        if (Number.isFinite(parsed)) q = parsed;
+      }
+    }
+    if (q <= 0) continue;
+    if (enc === 'br') brAllowed = true;
+    if (enc === 'gzip') gzipAllowed = true;
+  }
+
+  if (brAllowed && asset.br) return 'br';
+  if (gzipAllowed && asset.gzip) return 'gzip';
+  return 'identity';
+}
+
+function etagMatches(ifNoneMatch: string | string[] | undefined, etag: string): boolean {
+  if (!ifNoneMatch) return false;
+  const raw = Array.isArray(ifNoneMatch) ? ifNoneMatch.join(',') : ifNoneMatch;
+  if (raw.trim() === '*') return true;
+  const normalize = (tag: string) => tag.trim().replace(/^W\//, '');
+  const target = normalize(etag);
+  return raw.split(',').some((candidate) => normalize(candidate) === target);
+}
+
+export interface BridgeMetrics {
+  bridgeEpoch: string;
+  sseClients: number;
+  screenWatchers: number;
+  screenReads: number;
+  screenDeltasSent: number;
+  screenFullSent: number;
+  screenBytesSent: number;
+  stateBroadcasts: number;
+  backgroundProbes: number;
+  briefComputations: number;
+  briefCacheHits: number;
+  staticCacheHits: number;
+  selectSwitches: number;
+  clientMetrics?: Record<string, number>;
+}
+
+export interface BridgeServer {
+  server: http.Server;
+  sessions: SessionStore;
+  bridgeEpoch: string;
+  getMetrics(): BridgeMetrics;
+  handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void>;
+  start(options?: { socketPath?: string }): Promise<{ host: string; port: number; socketPath?: string }>;
+  stop(): Promise<void>;
+}
+
+export interface BridgeServerOptions {
+  staleStatusClearMs?: number;
+  postWriteBurstDelaysMs?: number[];
+}
+
+export function createBridgeServer(
+  config: AppConfig,
+  client: CmuxClient,
+  options: BridgeServerOptions = {}
+): BridgeServer {
+  const bridgeEpoch = crypto.randomBytes(8).toString('hex');
+  const staleStatusClearMs = options.staleStatusClearMs ?? DEFAULT_STALE_STATUS_CLEAR_MS;
+  const burstDelaysTemplate = options.postWriteBurstDelaysMs ?? POST_WRITE_BURST_DELAYS_MS;
+
+  const sseClients = new Map<number, SseClient>();
+  const sseClientsByToken = new Map<string, SseClient>();
+  const pendingSseByIdentity = new Map<string, number>();
+  let pendingSseTotal = 0;
+  const screenStates = new Map<string, ScreenKeyState>();
+  const caffeinate = new CaffeinateController({ mockMode: config.mockMode });
+  const workspaceAllIdleSince = new Map<string, number>();
+  const lastStaleClearAt = new Map<string, number>();
+  const probeFailureBackoffUntil = new Map<string, number>();
+  const briefCache = new Map<string, AgentBrief>();
+  const staticAssetCache = new Map<string, CachedStaticAsset>();
+  let probeRoundRobinCursor = 0;
+
+  const surfaceActivityMap = new Map<
+    string,
+    {
+      lastTailHash: string;
+      lastChangedAt: number;
+      detected: AgentActivityState;
+      probedAt: number;
+    }
+  >();
+
+  const metrics = {
+    screenReads: 0,
+    screenDeltasSent: 0,
+    screenFullSent: 0,
+    screenBytesSent: 0,
+    stateBroadcasts: 0,
+    backgroundProbes: 0,
+    briefComputations: 0,
+    briefCacheHits: 0,
+    staticCacheHits: 0,
+    selectSwitches: 0,
+  };
+
+  function recordSurfaceSample(surfaceRef: string, text: string): boolean {
+    const now = Date.now();
+    // Canonical tail hash ensures 35-line probes and 200-line screen reads compare identical windows
+    const tailHash = hashActivityTail(text);
+    const prev = surfaceActivityMap.get(surfaceRef);
+    const prevDetected = prev?.detected;
+    let lastChangedAt = prev?.lastChangedAt ?? 0;
+    if (prev && prev.lastTailHash !== tailHash) {
+      lastChangedAt = now;
+    }
+    const recentlyChanged = lastChangedAt > 0 && now - lastChangedAt <= SURFACE_RECENT_CHANGE_MS;
+    const detected = detectTerminalActivity(text, { recentlyChanged });
+    surfaceActivityMap.set(surfaceRef, {
+      lastTailHash: tailHash,
+      lastChangedAt,
+      detected,
+      probedAt: now,
+    });
+    return prevDetected !== undefined && prevDetected !== detected;
+  }
+
+  function applyActivityAndFinalize(
+    rawSnap: StateSnapshot,
+    enrichmentPending: boolean
+  ): StateSnapshot {
+    const now = Date.now();
+    const liveRefs = new Set<string>();
+    const liveWorkspaceRefs = new Set<string>();
+
+    for (const ws of rawSnap.workspaces) {
+      liveWorkspaceRefs.add(ws.ref);
+      let anyAgentWorking = false;
+      let anyAgentNeedsInput = false;
+      let totalAgentCount = 0;
+      let probedAgentCount = 0;
+
+      for (const surf of ws.surfaces) {
+        liveRefs.add(surf.ref);
+        if (!surf.role) {
+          surf.role = classifySurfaceRole(surf, ws.sidebar);
+        }
+        const sidebarAgent = ws.sidebar?.agents?.find((a) => a.surfaceRef === surf.ref);
+        const probed = surfaceActivityMap.get(surf.ref);
+        let activity: AgentActivityState = 'idle';
+
+        if (
+          sidebarAgent &&
+          (sidebarAgent.status === 'needs_input' || sidebarAgent.status === 'working')
+        ) {
+          activity = sidebarAgent.status;
+        } else if (probed) {
+          const stillRecentlyChanged =
+            probed.lastChangedAt > 0 && now - probed.lastChangedAt <= SURFACE_RECENT_CHANGE_MS;
+          if (
+            probed.detected === 'working' &&
+            !stillRecentlyChanged &&
+            now - probed.probedAt > SURFACE_RECENT_CHANGE_MS
+          ) {
+            activity = 'idle';
+          } else {
+            activity = probed.detected;
+          }
+        } else if (sidebarAgent) {
+          activity = sidebarAgent.status;
+        }
+
+        surf.activity = activity;
+        if (surf.role === 'agent') {
+          totalAgentCount++;
+          if (probed) probedAgentCount++;
+          if (activity === 'needs_input') anyAgentNeedsInput = true;
+          else if (activity === 'working') anyAgentWorking = true;
+        }
+      }
+
+      const allAgentsConfirmedIdle =
+        totalAgentCount > 0 &&
+        probedAgentCount === totalAgentCount &&
+        !anyAgentWorking &&
+        !anyAgentNeedsInput &&
+        ws.unreadCount === 0;
+
+      if (anyAgentNeedsInput || ws.unreadCount > 0 || ws.status === 'needs_input') {
+        ws.status = 'needs_input';
+        workspaceAllIdleSince.delete(ws.ref);
+      } else if (anyAgentWorking) {
+        ws.status = 'working';
+        workspaceAllIdleSince.delete(ws.ref);
+      } else if (allAgentsConfirmedIdle) {
+        if (ws.status === 'working') {
+          ws.status = 'idle';
+        }
+        const idleSince = workspaceAllIdleSince.get(ws.ref) ?? now;
+        if (!workspaceAllIdleSince.has(ws.ref)) {
+          workspaceAllIdleSince.set(ws.ref, idleSince);
+        }
+        if (
+          rawSnap.health.cmuxReachable &&
+          typeof client.clearStatus === 'function' &&
+          now - idleSince >= staleStatusClearMs
+        ) {
+          const stalePills = (ws.sidebar?.statuses ?? []).filter(
+            (pill) => pill.key && normalizeAgentState(pill.value) === 'working'
+          );
+          for (const pill of stalePills) {
+            const clearKey = `${ws.ref}:${pill.key}`;
+            const prevClear = lastStaleClearAt.get(clearKey) ?? 0;
+            if (now - prevClear >= STALE_STATUS_CLEAR_COOLDOWN_MS) {
+              lastStaleClearAt.set(clearKey, now);
+              void client
+                .clearStatus({ workspace: ws.ref, key: pill.key })
+                .then(() => {
+                  scheduleStateBroadcast();
+                })
+                .catch(() => {
+                  // Best-effort cleanup; cooldown prevents hammering
+                });
+            }
+          }
+        }
+      } else {
+        workspaceAllIdleSince.delete(ws.ref);
+      }
+    }
+
+    for (const key of Array.from(surfaceActivityMap.keys())) {
+      if (!liveRefs.has(key)) {
+        surfaceActivityMap.delete(key);
+        probeFailureBackoffUntil.delete(key);
+      }
+    }
+    for (const wsRef of Array.from(workspaceAllIdleSince.keys())) {
+      if (!liveWorkspaceRefs.has(wsRef)) {
+        workspaceAllIdleSince.delete(wsRef);
+      }
+    }
+    for (const clearKey of Array.from(lastStaleClearAt.keys())) {
+      const wsRef = clearKey.slice(0, clearKey.lastIndexOf(':'));
+      if (!liveWorkspaceRefs.has(wsRef)) {
+        lastStaleClearAt.delete(clearKey);
+      }
+    }
+
+    const caffState = caffeinate.getState();
+    const healthWithEpoch = { ...rawSnap.health, bridgeEpoch };
+    return {
+      ...rawSnap,
+      bridgeEpoch,
+      enrichmentPending,
+      health: healthWithEpoch,
+      caffeinate: caffState,
+      revision: computeStateRevision(healthWithEpoch, rawSnap.workspaces, rawSnap.notifications, {
+        caffeinate: caffState.active,
+        stale: Boolean(rawSnap.staleSince),
+        enrichmentPending,
+      }),
+    };
+  }
+
+  let backgroundProbeRunning = false;
+
+  async function runSurfaceProbes(
+    targets: Array<{ workspaceRef: string; surfaceRef: string }>
+  ): Promise<boolean> {
+    let anyChanged = false;
+    let idx = 0;
+    const workerCount = Math.min(SURFACE_PROBE_CONCURRENCY, targets.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (idx < targets.length && !shuttingDown) {
+          const target = targets[idx++];
+          metrics.backgroundProbes += 1;
+          try {
+            // scrollback: false avoids cmux copying full scrollback buffers during activity probes
+            const sample = await client.readScreen({
+              workspace: target.workspaceRef,
+              surface: target.surfaceRef,
+              lines: 35,
+              scrollback: false,
+              priority: 'background',
+            });
+            probeFailureBackoffUntil.delete(target.surfaceRef);
+            const changed = recordSurfaceSample(target.surfaceRef, sample.text);
+            if (changed) anyChanged = true;
+          } catch {
+            // Back off repeatedly failing candidates so they don't starve healthy surfaces
+            probeFailureBackoffUntil.set(
+              target.surfaceRef,
+              Date.now() + SURFACE_PROBE_FAILURE_BACKOFF_MS
+            );
+          }
+        }
+      })
+    );
+    return anyChanged;
+  }
+
+  async function enrichSnapshot(
+    rawSnap: StateSnapshot,
+    opts: { awaitProbes: boolean }
+  ): Promise<StateSnapshot> {
+    const now = Date.now();
+    const candidates: Array<{ workspaceRef: string; surfaceRef: string }> = [];
+
+    for (const ws of rawSnap.workspaces) {
+      for (const surf of ws.surfaces) {
+        const role = classifySurfaceRole(surf, ws.sidebar);
+        surf.role = role;
+        if (
+          rawSnap.health.cmuxReachable &&
+          role === 'agent' &&
+          (surf.type === 'terminal' || surf.type === 'agent-session')
+        ) {
+          const backoffUntil = probeFailureBackoffUntil.get(surf.ref) ?? 0;
+          if (now < backoffUntil) continue;
+          const cached = surfaceActivityMap.get(surf.ref);
+          if (!cached || now - cached.probedAt >= SURFACE_PROBE_TTL_MS) {
+            candidates.push({ workspaceRef: ws.ref, surfaceRef: surf.ref });
+          }
+        }
+      }
+    }
+
+    // Fair round-robin selection when candidate count exceeds MAX_PROBED_AGENT_SURFACES
+    let toProbe = candidates;
+    if (candidates.length > MAX_PROBED_AGENT_SURFACES) {
+      const start = probeRoundRobinCursor % candidates.length;
+      const rotated = [...candidates.slice(start), ...candidates.slice(0, start)];
+      toProbe = rotated.slice(0, MAX_PROBED_AGENT_SURFACES);
+      probeRoundRobinCursor = (start + MAX_PROBED_AGENT_SURFACES) % candidates.length;
+    }
+
+    if (toProbe.length > 0) {
+      if (opts.awaitProbes) {
+        await runSurfaceProbes(toProbe);
+        return applyActivityAndFinalize(rawSnap, false);
+      }
+
+      // Publish structural snapshot immediately; run probes asynchronously and broadcast if state changed
+      const immediate = applyActivityAndFinalize(rawSnap, true);
+      if (!backgroundProbeRunning && !shuttingDown) {
+        backgroundProbeRunning = true;
+        void runSurfaceProbes(toProbe)
+          .then((anyChanged) => {
+            if (shuttingDown || !cachedState) return;
+            const prevRev = cachedState.revision;
+            const updated = applyActivityAndFinalize(cachedState, false);
+            cachedState = updated;
+            cachedStateAt = Date.now();
+            if (anyChanged || updated.revision !== prevRev) {
+              pushStateToClients(updated, false);
+            }
+          })
+          .finally(() => {
+            backgroundProbeRunning = false;
+          });
+      }
+      return immediate;
+    }
+
+    return applyActivityAndFinalize(rawSnap, false);
+  }
+
+  function dropSseClient(sub: SseClient): void {
+    if (!sseClients.delete(sub.id)) return;
+    sseClientsByToken.delete(sub.clientId);
+    pruneUnusedWatchers();
+    try {
+      if (!sub.res.writableEnded && !sub.res.destroyed) {
+        sub.res.end();
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const sessions = new SessionStore({
+    onInvalidate(sessionId) {
+      for (const sub of Array.from(sseClients.values())) {
+        if (sub.sessionId === sessionId) {
+          dropSseClient(sub);
+        }
+      }
+    },
+  });
+
+  let nextClientId = 1;
+  let nextScreenRev = 1;
+  let cachedState: StateSnapshot | null = null;
+  let cachedStateAt = 0;
+  let lastStateRefreshAt = 0;
+  let structuralGen = 0;
+  let latestCommittedGen = 0;
+  let structuralFlight: Promise<{ gen: number; rawSnap: StateSnapshot }> | null = null;
+  let stateDebounceTimer: NodeJS.Timeout | null = null;
+  let statePollTimer: NodeJS.Timeout | null = null;
+  let keepAliveTimer: NodeJS.Timeout | null = null;
+  let stopEventStream: (() => void) | null = null;
+  let publicDirRealPromise: Promise<string> | null = null;
+  let shuttingDown = false;
+  let stopPromise: Promise<void> | null = null;
+
+  function flushSseClient(sub: SseClient): void {
+    if (!sseClients.has(sub.id)) return;
+    if (sub.res.writableEnded || sub.res.destroyed) {
+      dropSseClient(sub);
+      return;
+    }
+
+    sub.draining = false;
+    sub.stalledSince = null;
+
+    if (sub.pendingStateFrame) {
+      const frame = sub.pendingStateFrame;
+      sub.pendingStateFrame = undefined;
+      if (!writeRawSse(sub, frame, 'state')) {
+        return;
+      }
+    }
+    if (sub.pendingScreen) {
+      const pending = sub.pendingScreen;
+      sub.pendingScreen = undefined;
+      if (pending.kind === 'screen') {
+        sub.lastScreenSurface = pending.meta.surfaceRef;
+        sub.lastScreenHash = pending.meta.hash;
+        sub.lastScreenRev = pending.meta.rev;
+        sub.lastScreenLines = pending.meta.lines;
+      } else {
+        sub.lastScreenHash = undefined;
+        sub.lastScreenLines = undefined;
+      }
+      if (!writeRawSse(sub, pending.frame, 'screen')) {
+        return;
+      }
+    }
+    while (sub.pendingEvents.length > 0) {
+      const frame = sub.pendingEvents.shift()!;
+      if (!writeRawSse(sub, frame, 'event')) {
+        return;
+      }
+    }
+  }
+
+  function writeRawSse(
+    sub: SseClient,
+    frame: string,
+    kind: 'state' | 'screen' | 'event' | 'keepalive'
+  ): boolean {
+    if (!sseClients.has(sub.id)) return false;
+    if (sub.res.writableEnded || sub.res.destroyed) {
+      dropSseClient(sub);
+      return false;
+    }
+
+    const now = Date.now();
+    if (
+      sub.res.writableLength > MAX_SSE_BUFFER_BYTES ||
+      (sub.stalledSince !== null && now - sub.stalledSince > MAX_SSE_STALL_MS)
+    ) {
+      dropSseClient(sub);
+      return false;
+    }
+
+    if (sub.draining) {
+      if (kind === 'state') {
+        sub.pendingStateFrame = frame;
+      } else if (kind === 'event') {
+        if (sub.pendingEvents.length >= 16) sub.pendingEvents.shift();
+        sub.pendingEvents.push(frame);
+      }
+      return false;
+    }
+
+    try {
+      const ok = sub.res.write(frame);
+      if (sub.res.writableLength > MAX_SSE_BUFFER_BYTES) {
+        dropSseClient(sub);
+        return false;
+      }
+      if (!ok) {
+        sub.draining = true;
+        sub.stalledSince = now;
+        sub.res.once('drain', () => flushSseClient(sub));
+      }
+      return ok;
+    } catch {
+      dropSseClient(sub);
+      return false;
+    }
+  }
+
+  function pushStateToClients(snap: StateSnapshot, force: boolean): void {
+    let serialized: string | null = null;
+    for (const sub of Array.from(sseClients.values())) {
+      if (force || sub.lastStateRevision !== snap.revision) {
+        if (serialized === null) {
+          serialized = formatSseFrame('state', snap);
+          metrics.stateBroadcasts += 1;
+        }
+        sub.lastStateRevision = snap.revision;
+        writeRawSse(sub, serialized, 'state');
+      }
+    }
+  }
+
+  function fetchStructuralSnapshot(force: boolean): Promise<{ gen: number; rawSnap: StateSnapshot }> {
+    if (!force && structuralFlight) {
+      return structuralFlight;
+    }
+    const gen = ++structuralGen;
+    const flight = client
+      .getState(force ? { force: true } : undefined)
+      .then((rawSnap) => ({ gen, rawSnap }))
+      .finally(() => {
+        if (structuralFlight === flight) {
+          structuralFlight = null;
+        }
+      });
+    structuralFlight = flight;
+    return flight;
+  }
+
+  async function refreshState(opts: { awaitProbes?: boolean; force?: boolean } = {}): Promise<StateSnapshot> {
+    const awaitProbes = opts.awaitProbes !== false;
+    const { gen, rawSnap } = await fetchStructuralSnapshot(Boolean(opts.force));
+    const snap = await enrichSnapshot(rawSnap, { awaitProbes });
+    if (gen >= latestCommittedGen) {
+      latestCommittedGen = gen;
+      cachedState = snap;
+      cachedStateAt = Date.now();
+      lastStateRefreshAt = cachedStateAt;
+    }
+    return snap;
+  }
+
+  function getFreshCachedState(): StateSnapshot | null {
+    if (!cachedState) return null;
+    if (Date.now() - cachedStateAt > STATE_CACHE_TTL_MS) return null;
+    return cachedState;
+  }
+
+  async function broadcastState(force = false): Promise<void> {
+    if (sseClients.size === 0 || shuttingDown) return;
+    let snap: StateSnapshot;
+    try {
+      // Background SSE refreshes publish structural state promptly without blocking on cold probes
+      snap = await refreshState({ awaitProbes: false });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const staleHealth = {
+        ok: false,
+        mockMode: config.mockMode,
+        cmuxReachable: false,
+        bridgeEpoch,
+        errorCode: 'unknown' as const,
+        error: message.slice(0, 240),
+      };
+      const prevWs = cachedState?.workspaces ?? [];
+      const prevNotifs = cachedState?.notifications ?? [];
+      const staleSince =
+        cachedState?.staleSince ?? cachedState?.timestamp ?? new Date().toISOString();
+      snap = {
+        revision: computeStateRevision(staleHealth, prevWs, prevNotifs, {
+          caffeinate: caffeinate.getState().active,
+          stale: true,
+        }),
+        bridgeEpoch,
+        timestamp: new Date().toISOString(),
+        staleSince,
+        health: staleHealth,
+        caffeinate: caffeinate.getState(),
+        workspaces: prevWs,
+        notifications: prevNotifs,
+      };
+      cachedState = snap;
+    }
+
+    pushStateToClients(snap, force);
+  }
+
+  function scheduleStateBroadcast(): void {
+    if (shuttingDown || sseClients.size === 0 || stateDebounceTimer) return;
+    const elapsed = Date.now() - lastStateRefreshAt;
+    const delay = Math.max(120, MIN_STATE_REFRESH_MS - elapsed);
+    stateDebounceTimer = setTimeout(() => {
+      stateDebounceTimer = null;
+      void broadcastState();
+    }, delay);
+    stateDebounceTimer.unref?.();
+  }
+
+  function getScreenKey(workspace: string | undefined, surface: string, lines: number): string {
+    return `${workspace ?? ''}|${surface}|${lines}`;
+  }
+
+  function getCachedBrief(rawScreen: ScreenSnapshot, workspace?: string): AgentBrief {
+    const ws = cachedState?.workspaces.find(
+      (w) =>
+        (workspace && (w.ref === workspace || w.uuid === workspace)) ||
+        w.surfaces.some((s) => s.ref === rawScreen.surfaceRef || s.uuid === rawScreen.surfaceRef)
+    );
+    const notifKey = cachedState
+      ? `${cachedState.notifications.length}:${cachedState.notifications.filter((n) => !n.isRead).length}`
+      : '0:0';
+    const wsKey = ws ? `${ws.ref}:${ws.status}:${ws.unreadCount}` : '';
+    const cacheKey = `${rawScreen.surfaceRef}|${rawScreen.hash}|${wsKey}|${notifKey}`;
+    const hit = briefCache.get(cacheKey);
+    if (hit) {
+      metrics.briefCacheHits += 1;
+      return hit;
+    }
+    metrics.briefComputations += 1;
+    const brief = extractAgentBrief({
+      text: rawScreen.text,
+      workspace: ws,
+      notifications: cachedState?.notifications,
+    });
+    if (briefCache.size >= MAX_BRIEF_CACHE_ENTRIES) {
+      const oldest = briefCache.keys().next().value;
+      if (oldest) briefCache.delete(oldest);
+    }
+    briefCache.set(cacheKey, brief);
+    return brief;
+  }
+
+  function getSubscribersForKey(key: string): SseClient[] {
+    const subs: SseClient[] = [];
+    for (const sub of sseClients.values()) {
+      if (!sub.surface) continue;
+      if (getScreenKey(sub.workspace, sub.surface, sub.lines) === key) {
+        subs.push(sub);
+      }
+    }
+    return subs;
+  }
+
+  function getOrCreateWatcher(
+    workspace: string | undefined,
+    surface: string,
+    lines: number
+  ): ScreenKeyState {
+    const key = getScreenKey(workspace, surface, lines);
+    let st = screenStates.get(key);
+    if (!st) {
+      st = {
+        key,
+        workspace,
+        surface,
+        lines,
+        timer: null,
+        dirtyGen: 0,
+        completedGen: 0,
+        burstDelays: [],
+        lastRev: 0,
+        unchangedCount: 0,
+        nextPollAt: 0,
+      };
+      screenStates.set(key, st);
+    }
+    return st;
+  }
+
+  function clearWatcherTimer(st: ScreenKeyState): void {
+    if (st.timer) {
+      clearTimeout(st.timer);
+      st.timer = null;
+    }
+  }
+
+  function pruneUnusedWatchers(): void {
+    const activeKeys = new Set<string>();
+    for (const sub of sseClients.values()) {
+      if (sub.surface) {
+        activeKeys.add(getScreenKey(sub.workspace, sub.surface, sub.lines));
+      }
+    }
+    for (const [key, st] of screenStates) {
+      if (!activeKeys.has(key) && !st.inFlight) {
+        clearWatcherTimer(st);
+        screenStates.delete(key);
+      }
+    }
+  }
+
+  function scheduleWatcherDeadline(st: ScreenKeyState, delayMs: number): void {
+    if (shuttingDown) return;
+    if (getSubscribersForKey(st.key).length === 0) {
+      clearWatcherTimer(st);
+      if (!st.inFlight) screenStates.delete(st.key);
+      return;
+    }
+    const clamped = Math.max(0, delayMs);
+    clearWatcherTimer(st);
+    st.nextPollAt = Date.now() + clamped;
+    st.timer = setTimeout(() => {
+      st.timer = null;
+      void pollSingleWatcher(st, 'background');
+    }, clamped);
+    st.timer.unref?.();
+  }
+
+  function deliverScreenErrorToSubscriber(
+    sub: SseClient,
+    surfaceRef: string,
+    errFrame: string
+  ): void {
+    // Clear hash + line base on error so recovery always emits a full screen reset
+    sub.lastScreenHash = undefined;
+    sub.lastScreenLines = undefined;
+    if (sub.draining) {
+      sub.pendingScreen = { kind: 'error', frame: errFrame, surfaceRef };
+      return;
+    }
+    sub.pendingScreen = undefined;
+    writeRawSse(sub, errFrame, 'screen');
+  }
+
+  function deliverScreenToSubscriber(
+    sub: SseClient,
+    readResult: ScreenReadResult,
+    forceFull = false
+  ): void {
+    const { rev, rawScreen, linesArr } = readResult;
+    const pendingError = sub.pendingScreen?.kind === 'error';
+    const effectiveSurface =
+      sub.pendingScreen?.kind === 'screen' ? sub.pendingScreen.meta.surfaceRef : sub.lastScreenSurface;
+    const effectiveHash =
+      sub.pendingScreen?.kind === 'screen' ? sub.pendingScreen.meta.hash : sub.lastScreenHash;
+    const effectiveRev =
+      sub.pendingScreen?.kind === 'screen' ? sub.pendingScreen.meta.rev : sub.lastScreenRev;
+
+    if (!forceFull && !pendingError && rev < effectiveRev) return;
+    if (
+      !forceFull &&
+      !pendingError &&
+      effectiveSurface === rawScreen.surfaceRef &&
+      effectiveHash === rawScreen.hash
+    ) {
+      return;
+    }
+
+    const basePayload: ScreenSnapshot = {
+      ...rawScreen,
+      rev,
+      epoch: bridgeEpoch,
+      selectionGen: sub.selectionGen,
+      ...(sub.wantBrief ? { brief: getCachedBrief(rawScreen, sub.workspace) } : {}),
+    };
+
+    // Under backpressure, always coalesce to a full reset frame (superseding any queued screen_error)
+    if (sub.draining) {
+      const fullFrame = formatSseFrame('screen', basePayload);
+      sub.pendingScreen = {
+        kind: 'screen',
+        frame: fullFrame,
+        meta: {
+          surfaceRef: rawScreen.surfaceRef,
+          hash: rawScreen.hash,
+          rev,
+          lines: linesArr,
+        },
+      };
+      return;
+    }
+
+    const canDelta =
+      !forceFull &&
+      !pendingError &&
+      sub.wantDelta &&
+      !sub.wantBrief &&
+      sub.lastScreenRev > 0 &&
+      sub.lastScreenSurface === rawScreen.surfaceRef &&
+      Array.isArray(sub.lastScreenLines);
+
+    if (canDelta && sub.lastScreenLines) {
+      const delta = computeScreenDelta(sub.lastScreenLines, linesArr, {
+        epoch: bridgeEpoch,
+        baseRev: sub.lastScreenRev,
+        rev,
+        snapshot: basePayload,
+        selectionGen: sub.selectionGen,
+      });
+      if (delta) {
+        const frame = formatSseFrame('screen_delta', delta);
+        sub.lastScreenSurface = rawScreen.surfaceRef;
+        sub.lastScreenHash = rawScreen.hash;
+        sub.lastScreenRev = rev;
+        sub.lastScreenLines = linesArr;
+        metrics.screenDeltasSent += 1;
+        metrics.screenBytesSent += Buffer.byteLength(frame, 'utf8');
+        writeRawSse(sub, frame, 'screen');
+        return;
+      }
+    }
+
+    const frame = formatSseFrame('screen', basePayload);
+    sub.lastScreenSurface = rawScreen.surfaceRef;
+    sub.lastScreenHash = rawScreen.hash;
+    sub.lastScreenRev = rev;
+    sub.lastScreenLines = linesArr;
+    metrics.screenFullSent += 1;
+    metrics.screenBytesSent += Buffer.byteLength(frame, 'utf8');
+    writeRawSse(sub, frame, 'screen');
+  }
+
+  async function readScreenSingleFlight(
+    workspace: string | undefined,
+    surface: string,
+    lines: number,
+    opts?: { priority?: 'interactive' | 'background' }
+  ): Promise<ScreenReadResult> {
+    const st = getOrCreateWatcher(workspace, surface, lines);
+    if (st.inFlight) return st.inFlight;
+
+    const rev = nextScreenRev++;
+    const readGen = st.dirtyGen;
+    metrics.screenReads += 1;
+
+    const promise = client
+      .readScreen({
+        workspace,
+        surface,
+        lines,
+        scrollback: true,
+        priority: opts?.priority ?? 'interactive',
+      })
+      .then((rawScreen) => {
+        const linesArr = rawScreen.text.split('\n');
+        const activityFlipped = recordSurfaceSample(rawScreen.surfaceRef, rawScreen.text);
+        if (activityFlipped) {
+          scheduleStateBroadcast();
+        }
+        if (rev > st.lastRev) {
+          const changed = st.lastHash !== undefined && st.lastHash !== rawScreen.hash;
+          st.lastRev = rev;
+          st.lastSnapshot = { ...rawScreen, rev, epoch: bridgeEpoch };
+          st.lastLines = linesArr;
+          if (st.lastHash === rawScreen.hash) {
+            st.unchangedCount++;
+          } else {
+            st.lastHash = rawScreen.hash;
+            st.unchangedCount = 0;
+            if (changed) {
+              // Echo observed: cancel remaining post-write burst probes
+              st.burstDelays = [];
+            }
+          }
+          if (readGen > st.completedGen) {
+            st.completedGen = readGen;
+          }
+        }
+        return { rev, rawScreen, linesArr };
+      })
+      .finally(() => {
+        if (st.inFlight === promise) {
+          st.inFlight = undefined;
+        }
+        const subs = getSubscribersForKey(st.key);
+        if (subs.length === 0) {
+          clearWatcherTimer(st);
+          screenStates.delete(st.key);
+        } else if (!shuttingDown && st.dirtyGen > st.completedGen && !st.timer) {
+          scheduleWatcherDeadline(st, 0);
+        }
+      });
+
+    st.inFlight = promise;
+    return promise;
+  }
+
+  async function pollSingleWatcher(
+    st: ScreenKeyState,
+    priority: 'interactive' | 'background'
+  ): Promise<void> {
+    if (shuttingDown) return;
+    const subs = getSubscribersForKey(st.key);
+    if (subs.length === 0) {
+      clearWatcherTimer(st);
+      if (!st.inFlight) screenStates.delete(st.key);
+      return;
+    }
+
+    const prevHash = st.lastHash;
+    try {
+      const readResult = await readScreenSingleFlight(st.workspace, st.surface, st.lines, {
+        priority,
+      });
+      const currentSubs = getSubscribersForKey(st.key);
+      for (const sub of currentSubs) {
+        deliverScreenToSubscriber(sub, readResult, false);
+      }
+
+      if (shuttingDown || currentSubs.length === 0) {
+        pruneUnusedWatchers();
+        return;
+      }
+
+      // If another mutation arrived while this read was in flight, immediately run trailing read
+      if (st.dirtyGen > st.completedGen) {
+        scheduleWatcherDeadline(st, 0);
+        return;
+      }
+
+      // If hash stayed unchanged and a post-write follow-up burst is active, schedule next short follow-up
+      if (prevHash === readResult.rawScreen.hash && st.burstDelays.length > 0) {
+        const nextBurstMs = st.burstDelays.shift()!;
+        scheduleWatcherDeadline(st, nextBurstMs);
+        return;
+      }
+
+      st.burstDelays = [];
+      const interval =
+        st.unchangedCount >= IDLE_POLLS_BEFORE_BACKOFF
+          ? config.screenIdlePollMs
+          : config.screenPollMs;
+      scheduleWatcherDeadline(st, interval);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const errFrame = formatSseFrame('screen_error', {
+        surfaceRef: st.surface,
+        epoch: bridgeEpoch,
+        error: message.slice(0, 240),
+      });
+      const currentSubs = getSubscribersForKey(st.key);
+      for (const sub of currentSubs) {
+        deliverScreenErrorToSubscriber(sub, st.surface, errFrame);
+      }
+      st.burstDelays = [];
+      if (!shuttingDown && currentSubs.length > 0) {
+        scheduleWatcherDeadline(st, config.screenIdlePollMs);
+      }
+    }
+  }
+
+  function triggerSurfacePoll(
+    surface: string,
+    opts?: { workspace?: string; burst?: boolean; priority?: 'interactive' | 'background' }
+  ): void {
+    if (shuttingDown) return;
+    const priority = opts?.priority ?? 'interactive';
+    const matched = new Set<ScreenKeyState>();
+    for (const sub of sseClients.values()) {
+      if (!sub.surface) continue;
+      if (sub.surface === surface) {
+        matched.add(getOrCreateWatcher(sub.workspace, sub.surface, sub.lines));
+      }
+    }
+    for (const st of matched) {
+      st.dirtyGen += 1;
+      st.unchangedCount = 0;
+      if (opts?.burst) {
+        st.burstDelays = [...burstDelaysTemplate];
+      }
+      clearWatcherTimer(st);
+      if (!st.inFlight) {
+        void pollSingleWatcher(st, priority);
+      }
+      // If a read IS already in flight, pollSingleWatcher's dirtyGen check will run the trailing read immediately upon completion!
+    }
+  }
+
+  function wakeMatchingWatchersForEvent(workspaceRef?: string, surfaceRef?: string): void {
+    if (shuttingDown || sseClients.size === 0) return;
+    const matched = new Set<ScreenKeyState>();
+    for (const sub of sseClients.values()) {
+      if (!sub.surface) continue;
+      if (surfaceRef) {
+        if (sub.surface === surfaceRef) {
+          matched.add(getOrCreateWatcher(sub.workspace, sub.surface, sub.lines));
+        }
+      } else if (workspaceRef) {
+        if (sub.workspace === workspaceRef) {
+          matched.add(getOrCreateWatcher(sub.workspace, sub.surface, sub.lines));
+        }
+      } else {
+        matched.add(getOrCreateWatcher(sub.workspace, sub.surface, sub.lines));
+      }
+    }
+    for (const st of matched) {
+      st.unchangedCount = 0;
+      if (!st.inFlight) {
+        scheduleWatcherDeadline(st, 25);
+      }
+    }
+  }
+
+  async function getPublicDirReal(): Promise<string> {
+    if (!publicDirRealPromise) {
+      publicDirRealPromise = fs.realpath(config.publicDir);
+    }
+    return publicDirRealPromise;
+  }
+
+  async function loadCachedStaticAsset(fullPathReal: string): Promise<CachedStaticAsset> {
+    const stat = await fs.stat(fullPathReal);
+    if (!stat.isFile()) {
+      throw new Error('Not a file');
+    }
+    const existing = staticAssetCache.get(fullPathReal);
+    if (existing && existing.mtimeMs === stat.mtimeMs && existing.size === stat.size) {
+      metrics.staticCacheHits += 1;
+      return existing;
+    }
+
+    const raw = await fs.readFile(fullPathReal);
+    const ext = path.extname(fullPathReal).toLowerCase();
+    const mime = MIME_TYPES[ext] ?? 'application/octet-stream';
+    const etagBase = crypto.createHash('sha1').update(raw).digest('hex').slice(0, 16);
+
+    let gzip: Buffer | undefined;
+    let br: Buffer | undefined;
+    if (COMPRESSIBLE_EXTS.has(ext) && raw.length >= 256) {
+      gzip = zlib.gzipSync(raw, { level: 6 });
+      br = zlib.brotliCompressSync(raw, {
+        params: {
+          [zlib.constants.BROTLI_PARAM_QUALITY]: 5,
+          [zlib.constants.BROTLI_PARAM_MODE]: zlib.constants.BROTLI_MODE_TEXT,
+        },
+      });
+    }
+
+    const entry: CachedStaticAsset = {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      mime,
+      etagBase,
+      raw,
+      gzip,
+      br,
+    };
+    staticAssetCache.set(fullPathReal, entry);
+    return entry;
+  }
+
+  async function serveStatic(
+    req: http.IncomingMessage,
+    urlPath: string,
+    method: string,
+    res: http.ServerResponse
+  ): Promise<void> {
+    const cleanPath = urlPath === '/' ? '/index.html' : urlPath;
+    if (!STATIC_ALLOWLIST.has(cleanPath)) {
+      sendJson(res, 404, { error: 'Not found' });
+      return;
+    }
+
+    try {
+      const publicDirReal = await getPublicDirReal();
+      const candidate = path.resolve(publicDirReal, `.${cleanPath}`);
+      const fullPathReal = await fs.realpath(candidate);
+      if (fullPathReal !== publicDirReal && !fullPathReal.startsWith(publicDirReal + path.sep)) {
+        sendJson(res, 403, { error: 'Forbidden' });
+        return;
+      }
+
+      const asset = await loadCachedStaticAsset(fullPathReal);
+      const encoding = negotiateEncoding(req.headers['accept-encoding'], asset);
+      const bodyBuf =
+        encoding === 'br' && asset.br
+          ? asset.br
+          : encoding === 'gzip' && asset.gzip
+            ? asset.gzip
+            : asset.raw;
+
+      const etag = `"${asset.etagBase}-${encoding}"`;
+      const cacheControl =
+        cleanPath === '/index.html' || cleanPath === '/sw.js'
+          ? 'no-cache'
+          : 'public, max-age=300';
+
+      const headers: Record<string, string> = {
+        'Content-Type': asset.mime,
+        'Cache-Control': cacheControl,
+        ETag: etag,
+        Vary: 'Accept-Encoding',
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+      };
+      if (encoding !== 'identity') {
+        headers['Content-Encoding'] = encoding;
+      }
+      if (cleanPath === '/index.html') {
+        headers['X-Frame-Options'] = 'DENY';
+      }
+
+      if (etagMatches(req.headers['if-none-match'], etag)) {
+        res.writeHead(304, headers);
+        res.end();
+        return;
+      }
+
+      headers['Content-Length'] = String(bodyBuf.length);
+      if (method === 'HEAD') {
+        res.writeHead(200, headers);
+        res.end();
+        return;
+      }
+
+      res.writeHead(200, headers);
+      res.end(bodyBuf);
+    } catch {
+      sendJson(res, 404, { error: 'Not found' });
+    }
+  }
+
+  async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const method = req.method ?? 'GET';
+
+    // Reject DNS-rebinding / unknown Host headers on all routes
+    if (!isHostAllowed(req, config)) {
+      sendJson(res, 403, { ok: false, error: 'Host header not allowed' });
+      return;
+    }
+
+    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+    const pathname = url.pathname;
+
+    // Static assets (PWA shell is public; APIs enforce auth)
+    if (!pathname.startsWith('/api/')) {
+      if (method !== 'GET' && method !== 'HEAD') {
+        sendJson(res, 405, { error: 'Method not allowed' });
+        return;
+      }
+      await serveStatic(req, pathname, method, res);
+      return;
+    }
+
+    // Auth endpoints
+    if (pathname === '/api/auth/login' && method === 'POST') {
+      if (!isOriginAllowed(req, false)) {
+        sendJson(res, 403, { ok: false, error: 'Cross-origin request blocked' });
+        return;
+      }
+
+      const tsCheck = checkTailscaleAllowlist(req, config);
+      if (!tsCheck.allowed) {
+        sendJson(res, 403, {
+          ok: false,
+          code: 'forbidden_user',
+          error: tsCheck.reason ?? 'Forbidden',
+        });
+        return;
+      }
+
+      if (!config.bridgeToken) {
+        sendJson(res, 200, { ok: true, authRequired: false });
+        return;
+      }
+
+      const peerKey = tsCheck.tailscaleUser || req.socket?.remoteAddress || 'local';
+      if (sessions.isLoginRateLimited(peerKey)) {
+        sendJson(res, 429, {
+          ok: false,
+          error: 'Too many failed sign-in attempts. Wait a few minutes and try again.',
+        });
+        return;
+      }
+
+      try {
+        requireJsonContentType(req);
+        const body = await readJsonBody(req);
+        const token = typeof body.token === 'string' ? body.token.trim() : '';
+        if (!token || !safeTokenEquals(token, config.bridgeToken)) {
+          sessions.recordLoginFailure(peerKey);
+          sendJson(res, 401, { ok: false, error: 'Invalid bridge token' });
+          return;
+        }
+        sessions.clearLoginFailures(peerKey);
+        const record = sessions.create(tsCheck.tailscaleUser);
+        sendJson(
+          res,
+          200,
+          { ok: true, authRequired: true },
+          { 'Set-Cookie': buildSessionCookie(record.id, req, config) }
+        );
+      } catch (err) {
+        const status = err instanceof HttpError ? err.statusCode : 400;
+        sendJson(res, status, {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Bad request',
+        });
+      }
+      return;
+    }
+
+    if (pathname === '/api/auth/pair/create' && method === 'POST') {
+      if (!isDirectLocalRequest(req)) {
+        sendJson(res, 403, {
+          ok: false,
+          error: 'Pairing codes can only be created from local loopback',
+        });
+        return;
+      }
+      if (config.bridgeToken) {
+        const authHeader = req.headers.authorization;
+        const provided =
+          typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+            ? authHeader.slice('Bearer '.length).trim()
+            : '';
+        if (!provided || !safeTokenEquals(provided, config.bridgeToken)) {
+          sendJson(res, 401, { ok: false, error: 'Valid Bearer BRIDGE_TOKEN required' });
+          return;
+        }
+      }
+      const { code, expiresAt } = sessions.createPairingCode();
+      sendJson(res, 200, {
+        ok: true,
+        code,
+        expiresAt: new Date(expiresAt).toISOString(),
+        ttlSeconds: Math.max(1, Math.round((expiresAt - Date.now()) / 1000)),
+      });
+      return;
+    }
+
+    if (pathname === '/api/auth/pair/redeem' && method === 'POST') {
+      if (!isOriginAllowed(req, false)) {
+        sendJson(res, 403, { ok: false, error: 'Cross-origin request blocked' });
+        return;
+      }
+      const tsCheck = checkTailscaleAllowlist(req, config);
+      if (!tsCheck.allowed) {
+        sendJson(res, 403, {
+          ok: false,
+          code: 'forbidden_user',
+          error: tsCheck.reason ?? 'Forbidden',
+        });
+        return;
+      }
+
+      if (!config.bridgeToken) {
+        sendJson(res, 200, { ok: true, authRequired: false });
+        return;
+      }
+
+      const peerKey = tsCheck.tailscaleUser || req.socket?.remoteAddress || 'local';
+      if (sessions.isLoginRateLimited(peerKey)) {
+        sendJson(res, 429, {
+          ok: false,
+          error: 'Too many failed sign-in attempts. Wait a few minutes and try again.',
+        });
+        return;
+      }
+
+      try {
+        requireJsonContentType(req);
+        const body = await readJsonBody(req);
+        const code = typeof body.code === 'string' ? body.code.trim() : '';
+        if (!code || !sessions.consumePairingCode(code)) {
+          sessions.recordLoginFailure(peerKey);
+          sendJson(res, 401, {
+            ok: false,
+            code: 'pairing_invalid',
+            error: 'Pairing code expired or already used. Scan a fresh QR code on your Mac.',
+          });
+          return;
+        }
+        sessions.clearLoginFailures(peerKey);
+        const record = sessions.create(tsCheck.tailscaleUser);
+        sendJson(
+          res,
+          200,
+          { ok: true, authRequired: true },
+          { 'Set-Cookie': buildSessionCookie(record.id, req, config) }
+        );
+      } catch (err) {
+        const status = err instanceof HttpError ? err.statusCode : 400;
+        sendJson(res, status, {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Bad request',
+        });
+      }
+      return;
+    }
+
+    if (pathname === '/api/auth/logout' && method === 'POST') {
+      if (!isOriginAllowed(req, false)) {
+        sendJson(res, 403, { ok: false, error: 'Cross-origin request blocked' });
+        return;
+      }
+      const cookies = parseCookies(req.headers.cookie);
+      const sessionId = cookies[AUTH_COOKIE_NAME];
+      if (sessionId) {
+        sessions.revoke(sessionId);
+        for (const sub of Array.from(sseClients.values())) {
+          if (sub.sessionId === sessionId) {
+            dropSseClient(sub);
+          }
+        }
+      }
+      sendJson(res, 200, { ok: true }, { 'Set-Cookie': buildClearSessionCookie() });
+      return;
+    }
+
+    // Health endpoint (reports auth requirement & reason code without leaking state)
+    if (pathname === '/api/health' && method === 'GET') {
+      let auth = checkAuth(req, config, sessions);
+      if (!auth.authorized && isDirectLocalManagementBearer(req, config)) {
+        auth = {
+          authorized: true,
+          identity: 'local-management',
+          viaBearer: true,
+        };
+      }
+      const forceHealth = url.searchParams.get('force') === '1';
+      let health = undefined;
+      if (auth.authorized) {
+        const rawHealth = await client.getHealth({
+          force: forceHealth,
+          cached: !forceHealth,
+        });
+        health = { ...rawHealth, bridgeEpoch };
+      }
+      sendJson(res, 200, {
+        ok: true,
+        bridgeEpoch,
+        authRequired: Boolean(config.bridgeToken) || config.allowedTailscaleUsers.length > 0,
+        authenticated: auth.authorized,
+        authCode: auth.code,
+        tailscaleUser: auth.tailscaleUser,
+        caffeinate: auth.authorized ? caffeinate.getState() : undefined,
+        health,
+      });
+      return;
+    }
+
+    // Enforce auth on all remaining /api/* routes (direct loopback management Bearer allowed on /api/caffeinate)
+    let auth = checkAuth(req, config, sessions);
+    if (
+      !auth.authorized &&
+      pathname === '/api/caffeinate' &&
+      isDirectLocalManagementBearer(req, config)
+    ) {
+      auth = {
+        authorized: true,
+        identity: 'local-management',
+        viaBearer: true,
+      };
+    }
+    if (!auth.authorized) {
+      sendJson(res, auth.statusCode ?? 401, {
+        ok: false,
+        code: auth.code,
+        error: auth.reason ?? 'Unauthorized',
+      });
+      return;
+    }
+
+    // Enforce CSRF / Origin + Content-Type on all authenticated POST routes
+    if (method === 'POST') {
+      if (!isOriginAllowed(req, auth.viaBearer)) {
+        sendJson(res, 403, { ok: false, error: 'Cross-origin request blocked' });
+        return;
+      }
+      try {
+        requireJsonContentType(req);
+      } catch (err) {
+        const status = err instanceof HttpError ? err.statusCode : 415;
+        sendJson(res, status, {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Unsupported Media Type',
+        });
+        return;
+      }
+    }
+
+    try {
+      if (pathname === '/api/state' && method === 'GET') {
+        const fast = url.searchParams.get('fast') === '1';
+        const force = url.searchParams.get('force') === '1';
+        const state = await refreshState({ awaitProbes: !fast, force });
+        sendJson(res, 200, state);
+        return;
+      }
+
+      if (pathname === '/api/events' && method === 'GET') {
+        if (shuttingDown) {
+          sendJson(res, 503, { ok: false, error: 'Bridge is shutting down' });
+          return;
+        }
+
+        // Reserve SSE slot BEFORE awaiting initial state so concurrent opens cannot bypass caps
+        let identityCount = pendingSseByIdentity.get(auth.identity) ?? 0;
+        for (const existing of sseClients.values()) {
+          if (existing.identity === auth.identity) identityCount++;
+        }
+        if (sseClients.size + pendingSseTotal >= config.maxSseClients) {
+          sendJson(res, 429, { ok: false, error: 'Too many active event streams' });
+          return;
+        }
+        if (identityCount >= config.maxSsePerIdentity) {
+          sendJson(res, 429, { ok: false, error: 'Too many active event streams for this client' });
+          return;
+        }
+
+        pendingSseTotal++;
+        pendingSseByIdentity.set(auth.identity, (pendingSseByIdentity.get(auth.identity) ?? 0) + 1);
+        const releasePending = () => {
+          pendingSseTotal = Math.max(0, pendingSseTotal - 1);
+          const next = (pendingSseByIdentity.get(auth.identity) ?? 1) - 1;
+          if (next <= 0) pendingSseByIdentity.delete(auth.identity);
+          else pendingSseByIdentity.set(auth.identity, next);
+        };
+
+        const surface = asNonEmptyString(url.searchParams.get('surface'));
+        const workspace = asNonEmptyString(url.searchParams.get('workspace'));
+        const linesRaw = Number.parseInt(url.searchParams.get('lines') ?? '200', 10);
+        const lines = Number.isFinite(linesRaw) ? Math.max(20, Math.min(linesRaw, 1500)) : 200;
+        const selectionGenRaw = Number.parseInt(url.searchParams.get('selectionGen') ?? '0', 10);
+        const selectionGen = Number.isFinite(selectionGenRaw) && selectionGenRaw >= 0 ? selectionGenRaw : 0;
+        const wantBrief = url.searchParams.get('brief') !== '0';
+        const wantDelta = url.searchParams.get('delta') === '1';
+        const wantCmuxEvents = url.searchParams.get('events') !== '0';
+
+        let initialState: StateSnapshot;
+        try {
+          // Never block initial SSE first-paint behind slow cold-surface probes
+          initialState = getFreshCachedState() ?? (await refreshState({ awaitProbes: false }));
+        } catch (err) {
+          releasePending();
+          sendJson(res, 503, {
+            ok: false,
+            error: err instanceof Error ? err.message : 'Failed to load cmux state',
+          });
+          return;
+        }
+
+        // Revalidate session and shutdown status after await before committing HTTP 200
+        if (shuttingDown) {
+          releasePending();
+          sendJson(res, 503, { ok: false, error: 'Bridge is shutting down' });
+          return;
+        }
+        if (auth.sessionId && !sessions.get(auth.sessionId)) {
+          releasePending();
+          sendJson(res, 401, {
+            ok: false,
+            code: 'session_expired',
+            error: 'Session was revoked or expired.',
+          });
+          return;
+        }
+        if (req.destroyed || res.writableEnded) {
+          releasePending();
+          return;
+        }
+
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+          'X-Accel-Buffering': 'no',
+        });
+        res.flushHeaders?.();
+
+        const id = nextClientId++;
+        const clientId = `sse_${crypto.randomBytes(12).toString('hex')}`;
+        const sub: SseClient = {
+          id,
+          clientId,
+          res,
+          identity: auth.identity,
+          sessionId: auth.sessionId,
+          workspace,
+          surface,
+          lines,
+          selectionGen,
+          wantBrief,
+          wantDelta,
+          wantCmuxEvents,
+          lastStateRevision: initialState.revision,
+          lastScreenRev: 0,
+          draining: false,
+          stalledSince: null,
+          pendingEvents: [],
+        };
+        sseClients.set(id, sub);
+        sseClientsByToken.set(clientId, sub);
+        releasePending();
+
+        const cleanup = () => {
+          sseClients.delete(id);
+          sseClientsByToken.delete(clientId);
+          pruneUnusedWatchers();
+        };
+        req.on('close', cleanup);
+        res.on('close', cleanup);
+
+        // Emit ready metadata so modern clients can use persistent POST /api/events/select + epoch tracking
+        writeRawSse(
+          sub,
+          formatSseFrame('ready', {
+            clientId,
+            bridgeEpoch,
+            delta: wantDelta,
+            selectionGen,
+          }),
+          'event'
+        );
+        writeRawSse(sub, formatSseFrame('state', initialState), 'state');
+
+        if (surface) {
+          const st = getOrCreateWatcher(workspace, surface, lines);
+          st.unchangedCount = 0;
+          const targetGen = selectionGen;
+          const matchesInitialTarget = () =>
+            sseClients.has(id) &&
+            sub.selectionGen === targetGen &&
+            sub.surface === surface &&
+            sub.workspace === workspace &&
+            sub.lines === lines;
+          try {
+            const readResult = await readScreenSingleFlight(workspace, surface, lines, {
+              priority: 'interactive',
+            });
+            if (matchesInitialTarget()) {
+              deliverScreenToSubscriber(sub, readResult, true);
+              scheduleWatcherDeadline(st, config.screenPollMs);
+            }
+          } catch (err) {
+            if (matchesInitialTarget()) {
+              deliverScreenErrorToSubscriber(
+                sub,
+                surface,
+                formatSseFrame('screen_error', {
+                  surfaceRef: surface,
+                  epoch: bridgeEpoch,
+                  selectionGen: targetGen,
+                  error: err instanceof Error ? err.message : String(err),
+                })
+              );
+              scheduleWatcherDeadline(st, config.screenIdlePollMs);
+            }
+          }
+        }
+        return;
+      }
+
+      if (pathname === '/api/events/select' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const clientId = asNonEmptyString(body.clientId);
+        if (!clientId) {
+          sendJson(res, 400, { ok: false, error: 'Missing required field: clientId' });
+          return;
+        }
+        const sub = sseClientsByToken.get(clientId);
+        if (
+          !sub ||
+          sub.identity !== auth.identity ||
+          (sub.sessionId && sub.sessionId !== auth.sessionId)
+        ) {
+          sendJson(res, 404, { ok: false, error: 'Active event stream not found' });
+          return;
+        }
+
+        const nextSurface = asNonEmptyString(body.surface);
+        const nextWorkspace = asNonEmptyString(body.workspace);
+        const linesRaw =
+          typeof body.lines === 'number'
+            ? body.lines
+            : Number.parseInt(String(body.lines ?? sub.lines), 10);
+        const nextLines = Number.isFinite(linesRaw)
+          ? Math.max(20, Math.min(linesRaw, 1500))
+          : sub.lines;
+        const explicitGen =
+          typeof body.selectionGen === 'number' && Number.isFinite(body.selectionGen)
+            ? Math.max(0, Math.floor(body.selectionGen))
+            : null;
+        if (
+          explicitGen !== null &&
+          (explicitGen < sub.selectionGen ||
+            (explicitGen === sub.selectionGen &&
+              (sub.surface !== nextSurface ||
+                sub.workspace !== nextWorkspace ||
+                sub.lines !== nextLines)))
+        ) {
+          sendJson(res, 200, {
+            ok: true,
+            ignored: true,
+            bridgeEpoch,
+            selectionGen: sub.selectionGen,
+          });
+          return;
+        }
+        const nextGen = explicitGen !== null ? explicitGen : sub.selectionGen + 1;
+
+        sub.workspace = nextWorkspace;
+        sub.surface = nextSurface;
+        sub.lines = nextLines;
+        sub.selectionGen = nextGen;
+        sub.lastScreenSurface = undefined;
+        sub.lastScreenHash = undefined;
+        sub.lastScreenRev = 0;
+        sub.lastScreenLines = undefined;
+        sub.pendingScreen = undefined;
+        metrics.selectSwitches += 1;
+
+        pruneUnusedWatchers();
+
+        if (nextSurface) {
+          const st = getOrCreateWatcher(nextWorkspace, nextSurface, nextLines);
+          st.unchangedCount = 0;
+          const targetGen = nextGen;
+          const matchesTarget = () =>
+            sseClients.has(sub.id) &&
+            sub.selectionGen === targetGen &&
+            sub.surface === nextSurface &&
+            sub.workspace === nextWorkspace &&
+            sub.lines === nextLines;
+          void readScreenSingleFlight(nextWorkspace, nextSurface, nextLines, {
+            priority: 'interactive',
+          })
+            .then((readResult) => {
+              if (!matchesTarget()) return;
+              deliverScreenToSubscriber(sub, readResult, true);
+              scheduleWatcherDeadline(st, config.screenPollMs);
+            })
+            .catch((err) => {
+              if (!matchesTarget()) return;
+              deliverScreenErrorToSubscriber(
+                sub,
+                nextSurface,
+                formatSseFrame('screen_error', {
+                  surfaceRef: nextSurface,
+                  epoch: bridgeEpoch,
+                  selectionGen: targetGen,
+                  error: err instanceof Error ? err.message : String(err),
+                })
+              );
+              scheduleWatcherDeadline(st, config.screenIdlePollMs);
+            });
+        }
+
+        sendJson(res, 200, {
+          ok: true,
+          bridgeEpoch,
+          selectionGen: nextGen,
+        });
+        return;
+      }
+
+      if (pathname === '/api/screen' && method === 'GET') {
+        const surface = asNonEmptyString(url.searchParams.get('surface'));
+        const workspace = asNonEmptyString(url.searchParams.get('workspace'));
+        if (!surface) {
+          sendJson(res, 400, { ok: false, error: 'Missing required query param: surface' });
+          return;
+        }
+        const linesRaw = Number.parseInt(url.searchParams.get('lines') ?? '200', 10);
+        const lines = Number.isFinite(linesRaw) ? Math.max(20, Math.min(linesRaw, 1500)) : 200;
+        const wantBrief = url.searchParams.get('brief') !== '0';
+        const { rev, rawScreen } = await readScreenSingleFlight(workspace, surface, lines, {
+          priority: 'interactive',
+        });
+        const responseScreen: ScreenSnapshot = {
+          ...rawScreen,
+          rev,
+          epoch: bridgeEpoch,
+          ...(wantBrief ? { brief: getCachedBrief(rawScreen, workspace) } : {}),
+        };
+        sendJson(res, 200, responseScreen);
+        return;
+      }
+
+      if (pathname === '/api/diff' && method === 'GET') {
+        const workspaceRef = asNonEmptyString(url.searchParams.get('workspace'));
+        if (!workspaceRef) {
+          sendJson(res, 400, { ok: false, error: 'Missing required query param: workspace' });
+          return;
+        }
+        const fresh = url.searchParams.get('fresh') === '1';
+        const state = getFreshCachedState() ?? (await refreshState({ awaitProbes: false }));
+        const ws = state.workspaces.find((w) => w.ref === workspaceRef || w.uuid === workspaceRef);
+        if (!ws) {
+          sendJson(res, 404, { ok: false, error: `Workspace not found: ${workspaceRef}` });
+          return;
+        }
+        if (config.mockMode) {
+          sendJson(res, 200, {
+            cwd: ws.sidebar.cwd ?? '/mock/workspace',
+            isGitRepo: true,
+            branch: ws.sidebar.gitBranch ?? 'main',
+            diffState: 'dirty',
+            statusShort: ' M src/auth/session.ts\n M src/auth/middleware.ts',
+            diff: [
+              '# Unstaged changes',
+              'diff --git a/src/auth/session.ts b/src/auth/session.ts',
+              '@@ -12,4 +12,6 @@ export function createSession() {',
+              '-  return rawToken;',
+              '+  const id = crypto.randomBytes(32).toString("base64url");',
+              '+  return store.save(id);',
+              ' }',
+            ].join('\n'),
+            truncated: false,
+          });
+          return;
+        }
+        const diff = await getGitDiff(ws.sidebar.cwd ?? '', { fresh });
+        sendJson(res, 200, diff);
+        return;
+      }
+
+      if (pathname === '/api/send' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const surface = asNonEmptyString(body.surface);
+        const workspace = asNonEmptyString(body.workspace);
+        const text = typeof body.text === 'string' ? body.text : '';
+        if (!surface) {
+          sendJson(res, 400, { ok: false, error: 'Missing required field: surface' });
+          return;
+        }
+        if (!text) {
+          sendJson(res, 400, { ok: false, error: 'Missing required field: text' });
+          return;
+        }
+        const mode = body.mode === 'send' ? 'send' : 'paste';
+        const submit = body.submit !== false;
+        const force = body.force === true;
+        await client.sendText({ workspace, surface, text, mode, submit, force });
+        // Targeted post-mutation poll + short echo follow-up burst on ONLY the mutated surface
+        triggerSurfacePoll(surface, { workspace, burst: true, priority: 'interactive' });
+        scheduleStateBroadcast();
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (pathname === '/api/key' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const surface = asNonEmptyString(body.surface);
+        const workspace = asNonEmptyString(body.workspace);
+        const key = asNonEmptyString(body.key);
+        if (!surface || !key) {
+          sendJson(res, 400, { ok: false, error: 'Missing required fields: surface, key' });
+          return;
+        }
+        const force = body.force !== false;
+        await client.sendKey({ workspace, surface, key, force });
+        // Targeted post-mutation poll + short echo follow-up burst on ONLY the mutated surface
+        triggerSurfacePoll(surface, { workspace, burst: true, priority: 'interactive' });
+        scheduleStateBroadcast();
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (pathname === '/api/workspaces' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const result = await client.newWorkspace({
+          name: asNonEmptyString(body.name),
+          cwd: asNonEmptyString(body.cwd),
+          command: asNonEmptyString(body.command),
+        });
+        scheduleStateBroadcast();
+        sendJson(res, 201, { ok: true, ...result });
+        return;
+      }
+
+      if (pathname === '/api/workspaces/select' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const workspace = asNonEmptyString(body.workspace);
+        if (!workspace) {
+          sendJson(res, 400, { ok: false, error: 'Missing required field: workspace' });
+          return;
+        }
+        await client.selectWorkspace(workspace);
+        scheduleStateBroadcast();
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (pathname === '/api/surfaces/close' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const surface = asNonEmptyString(body.surface);
+        const workspace = asNonEmptyString(body.workspace);
+        if (!surface) {
+          sendJson(res, 400, { ok: false, error: 'Missing required field: surface' });
+          return;
+        }
+        await client.closeSurface({ workspace, surface });
+        scheduleStateBroadcast();
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (pathname === '/api/notifications/read' && method === 'POST') {
+        const body = await readJsonBody(req);
+        await client.markNotificationRead({
+          id: asNonEmptyString(body.id),
+          workspace: asNonEmptyString(body.workspace),
+          all: body.all === true,
+        });
+        scheduleStateBroadcast();
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (pathname === '/api/caffeinate' && method === 'GET') {
+        sendJson(res, 200, { ok: true, ...caffeinate.getState() });
+        return;
+      }
+
+      if (pathname === '/api/caffeinate' && method === 'POST') {
+        const body = await readJsonBody(req);
+        if (typeof body.enabled !== 'boolean') {
+          sendJson(res, 400, { ok: false, error: 'Missing required boolean field: enabled' });
+          return;
+        }
+        const next = caffeinate.setEnabled(body.enabled);
+        scheduleStateBroadcast();
+        sendJson(res, 200, { ok: true, ...next });
+        return;
+      }
+
+      if (pathname === '/api/notifications/dismiss' && method === 'POST') {
+        const body = await readJsonBody(req);
+        await client.dismissNotification({
+          id: asNonEmptyString(body.id),
+          allRead: body.allRead === true,
+        });
+        scheduleStateBroadcast();
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      sendJson(res, 404, { ok: false, error: `Unknown API route: ${method} ${pathname}` });
+    } catch (err) {
+      if (err instanceof AmbiguousMutationError) {
+        sendJson(res, 504, {
+          ok: false,
+          outcomeUnknown: true,
+          error: err.message,
+        });
+        return;
+      }
+      if (err instanceof HttpError) {
+        sendJson(res, err.statusCode, { ok: false, error: err.message });
+        return;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      sendJson(res, 500, { ok: false, error: message });
+    }
+  }
+
+  const server = http.createServer((req, res) => {
+    void handleRequest(req, res).catch((err) => {
+      if (!res.headersSent) {
+        sendJson(res, 500, {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    });
+  });
+
+  return {
+    server,
+    sessions,
+    bridgeEpoch,
+    getMetrics(): BridgeMetrics {
+      return {
+        bridgeEpoch,
+        sseClients: sseClients.size,
+        screenWatchers: screenStates.size,
+        ...metrics,
+        clientMetrics: client.getMetrics?.(),
+      };
+    },
+    handleRequest,
+    async start(startOptions?: { socketPath?: string }) {
+      // Bind listener FIRST before starting background event streams or timers
+      await new Promise<void>((resolve, reject) => {
+        server.once('error', reject);
+        const onListening = () => {
+          server.off('error', reject);
+          resolve();
+        };
+        if (startOptions?.socketPath) {
+          server.listen(startOptions.socketPath, onListening);
+        } else {
+          server.listen(config.port, config.host, onListening);
+        }
+      });
+
+      stopEventStream = client.startEventStream((event) => {
+        // Lazily serialize cmux event frames ONLY if at least one client opted into them
+        let frame: string | null = null;
+        for (const sub of Array.from(sseClients.values())) {
+          if (sub.wantCmuxEvents) {
+            if (frame === null) frame = formatSseFrame('cmux', event);
+            writeRawSse(sub, frame, 'event');
+          }
+        }
+        // Scoped wake: only accelerate screen watchers matching the event's workspace/surface
+        wakeMatchingWatchersForEvent(event.workspaceRef, event.surfaceRef);
+        scheduleStateBroadcast();
+      });
+
+      statePollTimer = setInterval(() => {
+        void broadcastState();
+      }, config.statePollMs);
+      statePollTimer.unref?.();
+
+      keepAliveTimer = setInterval(() => {
+        sessions.prune();
+        for (const sub of Array.from(sseClients.values())) {
+          writeRawSse(sub, ': keepalive\n\n', 'keepalive');
+        }
+      }, 20_000);
+      keepAliveTimer.unref?.();
+
+      const addr = server.address();
+      const port = typeof addr === 'object' && addr ? addr.port : config.port;
+      return { host: config.host, port, socketPath: startOptions?.socketPath };
+    },
+
+    async stop() {
+      if (stopPromise) return stopPromise;
+      shuttingDown = true;
+
+      stopPromise = (async () => {
+        if (stateDebounceTimer) {
+          clearTimeout(stateDebounceTimer);
+          stateDebounceTimer = null;
+        }
+        if (statePollTimer) {
+          clearInterval(statePollTimer);
+          statePollTimer = null;
+        }
+        if (keepAliveTimer) {
+          clearInterval(keepAliveTimer);
+          keepAliveTimer = null;
+        }
+        for (const st of screenStates.values()) {
+          clearWatcherTimer(st);
+        }
+        screenStates.clear();
+
+        stopEventStream?.();
+        stopEventStream = null;
+        caffeinate.stop();
+
+        for (const sub of Array.from(sseClients.values())) {
+          dropSseClient(sub);
+        }
+        sseClients.clear();
+        sseClientsByToken.clear();
+        sessions.clear();
+
+        sharedProcessLimiter.cancelPending('Bridge shutting down');
+        await Promise.allSettled([client.dispose?.(), disposeGitProcesses()]);
+
+        if (server.listening) {
+          await new Promise<void>((resolve) => {
+            const deadline = setTimeout(() => {
+              server.closeAllConnections?.();
+              resolve();
+            }, SHUTDOWN_DEADLINE_MS);
+            deadline.unref();
+
+            server.close(() => {
+              clearTimeout(deadline);
+              resolve();
+            });
+            server.closeIdleConnections?.();
+          });
+        }
+      })();
+
+      return stopPromise;
+    },
+  };
+}

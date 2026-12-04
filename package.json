@@ -1,0 +1,17 @@
+{
+  "name": "cmux-relay",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-dependency local bridge, macOS menu bar app, and mobile PWA to monitor and steer local cmux coding agents over Tailscale",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "start": "node src/index.ts",
+    "start:mock": "MOCK_MODE=1 node src/index.ts",
+    "build:app": "./scripts/build-macos-app.sh",
+    "test": "node --test tests/*.test.ts"
+  }
+}

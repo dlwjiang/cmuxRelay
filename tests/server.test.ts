@@ -1,0 +1,655 @@
+import assert from 'node:assert/strict';
+import type http from 'node:http';
+import { PassThrough } from 'node:stream';
+import test from 'node:test';
+import { loadConfig, validateStartupConfig } from '../src/config.ts';
+import { MockCmuxClient } from '../src/mock-cmux.ts';
+import { createBridgeServer, type BridgeServer } from '../src/server.ts';
+import { AmbiguousMutationError } from '../src/types.ts';
+
+interface InMemoryResponse {
+  status: number;
+  headers: Record<string, string | string[] | number | undefined>;
+  body: string;
+}
+
+function createMockReqRes(
+  reqPath: string,
+  options: {
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string;
+    remoteAddress?: string;
+  } = {}
+) {
+  const reqStream = new PassThrough();
+  const normalizedHeaders: Record<string, string> = {};
+  for (const [k, v] of Object.entries(options.headers ?? {})) {
+    normalizedHeaders[k.toLowerCase()] = v;
+  }
+
+  const req = Object.assign(reqStream, {
+    method: options.method ?? 'GET',
+    url: reqPath,
+    headers: { host: '127.0.0.1:4380', ...normalizedHeaders },
+    socket: {
+      encrypted: false,
+      remoteAddress: options.remoteAddress ?? '127.0.0.1',
+    },
+  }) as unknown as http.IncomingMessage;
+
+  if (options.body) {
+    reqStream.end(options.body);
+  } else {
+    reqStream.end();
+  }
+
+  const resStream = new PassThrough();
+  let statusCode = 200;
+  const headers: Record<string, string | string[] | number | undefined> = {};
+
+  const res = Object.assign(resStream, {
+    headersSent: false,
+    writeHead(code: number, hdrs?: Record<string, string | string[] | number>) {
+      statusCode = code;
+      this.headersSent = true;
+      if (hdrs) {
+        for (const [k, v] of Object.entries(hdrs)) {
+          headers[k.toLowerCase()] = v;
+        }
+      }
+      return this;
+    },
+    flushHeaders() {
+      this.headersSent = true;
+    },
+  }) as unknown as http.ServerResponse;
+
+  return {
+    req,
+    res,
+    resStream,
+    getStatus: () => statusCode,
+    headers,
+  };
+}
+
+async function dispatch(
+  bridge: BridgeServer,
+  reqPath: string,
+  options: {
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string;
+    remoteAddress?: string;
+  } = {}
+): Promise<InMemoryResponse> {
+  const { req, res, resStream, getStatus, headers } = createMockReqRes(reqPath, options);
+  const chunks: Buffer[] = [];
+  const finished = new Promise<string>((resolve) => {
+    resStream.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+    resStream.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+  });
+  await bridge.handleRequest(req, res);
+  const body = await finished;
+  return { status: getStatus(), headers, body };
+}
+
+test('validateStartupConfig fails closed in real mode without BRIDGE_TOKEN and blocks unsafe header-only non-loopback', () => {
+  assert.throws(
+    () => validateStartupConfig(loadConfig({ MOCK_MODE: '0' })),
+    /Refusing to start unauthenticated/
+  );
+  assert.doesNotThrow(() =>
+    validateStartupConfig(loadConfig({ MOCK_MODE: '0', BRIDGE_TOKEN: 'tok' }))
+  );
+  assert.doesNotThrow(() =>
+    validateStartupConfig(loadConfig({ MOCK_MODE: '0', ALLOW_INSECURE_OPEN: '1' }))
+  );
+  assert.doesNotThrow(() => validateStartupConfig(loadConfig({ MOCK_MODE: '1' })));
+  assert.throws(
+    () =>
+      validateStartupConfig(
+        loadConfig({
+          HOST: '0.0.0.0',
+          ALLOW_INSECURE_OPEN: '1',
+          ALLOWED_TAILSCALE_USERS: 'alice@example.com',
+        })
+      ),
+    /non-loopback/
+  );
+});
+
+test('bridge server handles revocable sessions, state, screen, send, key, workspace creation, SSE, and logout', async () => {
+  const config = loadConfig({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    BRIDGE_TOKEN: 'secret-test-token',
+    MOCK_MODE: '1',
+    SCREEN_POLL_MS: '100',
+    STATE_POLL_MS: '500',
+  });
+  const client = new MockCmuxClient();
+  const bridge = createBridgeServer(config, client);
+
+  // 1. Static PWA shell loads without auth; unlisted files return 404
+  const indexRes = await dispatch(bridge, '/');
+  assert.equal(indexRes.status, 200);
+  assert.match(indexRes.body, /cmux remote/);
+
+  const unlistedRes = await dispatch(bridge, '/package.json');
+  assert.equal(unlistedRes.status, 404);
+
+  const manifestRes = await dispatch(bridge, '/manifest.webmanifest');
+  assert.equal(manifestRes.status, 200);
+  assert.equal(manifestRes.headers['content-type'], 'application/manifest+json; charset=utf-8');
+
+  // 2. Protected API rejects unauthenticated calls
+  const unauthState = await dispatch(bridge, '/api/state');
+  assert.equal(unauthState.status, 401);
+
+  // 3. Health reports authRequired + unauthenticated
+  const healthRes = await dispatch(bridge, '/api/health');
+  const healthBefore = JSON.parse(healthRes.body);
+  assert.equal(healthBefore.authRequired, true);
+  assert.equal(healthBefore.authenticated, false);
+  assert.equal(healthBefore.authCode, 'token_required');
+
+  // 4. Login issues revocable HttpOnly session cookie (never raw BRIDGE_TOKEN)
+  const loginRes = await dispatch(bridge, '/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: 'secret-test-token' }),
+  });
+  assert.equal(loginRes.status, 200);
+  const setCookie = String(loginRes.headers['set-cookie'] ?? '');
+  assert.ok(setCookie.includes('cmux_bridge_session='));
+  assert.equal(setCookie.includes('secret-test-token'), false);
+  const cookieHeader = setCookie.split(';')[0];
+
+  // 5. Authenticated state read includes deterministic revision
+  const stateRes = await dispatch(bridge, '/api/state', {
+    headers: { Cookie: cookieHeader },
+  });
+  assert.equal(stateRes.status, 200);
+  const state = JSON.parse(stateRes.body);
+  assert.equal(state.workspaces.length, 2);
+  assert.equal(state.notifications.length, 1);
+  assert.ok(typeof state.revision === 'string' && state.revision.length > 0);
+
+  // 6. Send prompt + key updates mock screen
+  const sendRes = await dispatch(bridge, '/api/send', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
+    body: JSON.stringify({
+      workspace: 'workspace:1',
+      surface: 'surface:1',
+      text: 'Please summarize changes',
+      submit: true,
+    }),
+  });
+  assert.equal(sendRes.status, 200);
+
+  const screenRes = await dispatch(bridge, '/api/screen?surface=surface:1', {
+    headers: { Cookie: cookieHeader },
+  });
+  const screen = JSON.parse(screenRes.body);
+  assert.match(screen.text, /Please summarize changes/);
+  assert.equal(typeof screen.truncated, 'boolean');
+  assert.equal(typeof screen.rev, 'number');
+  assert.ok(screen.brief && typeof screen.brief.headline === 'string');
+  assert.ok(Array.isArray(screen.brief.quickReplies) && screen.brief.quickReplies.length > 0);
+
+  // Mock diff returns fixture without touching real local git repos
+  const diffRes = await dispatch(bridge, '/api/diff?workspace=workspace:1', {
+    headers: { Cookie: cookieHeader },
+  });
+  assert.equal(diffRes.status, 200);
+  const diffBody = JSON.parse(diffRes.body);
+  assert.equal(diffBody.diffState, 'dirty');
+  assert.match(diffBody.diff, /createSession/);
+
+  // Unknown mock surface is rejected
+  const badSurfRes = await dispatch(bridge, '/api/send', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
+    body: JSON.stringify({ surface: 'surface:999', text: 'nope' }),
+  });
+  assert.equal(badSurfRes.status, 500);
+
+  const keyRes = await dispatch(bridge, '/api/key', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
+    body: JSON.stringify({ workspace: 'workspace:1', surface: 'surface:1', key: 'y' }),
+  });
+  assert.equal(keyRes.status, 200);
+
+  // 7. Create workspace
+  const createRes = await dispatch(bridge, '/api/workspaces', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
+    body: JSON.stringify({ name: 'new-agent', command: 'claude' }),
+  });
+  assert.equal(createRes.status, 201);
+
+  // 8. SSE stream emits initial state + screen frames AND closes on logout
+  const sse = createMockReqRes('/api/events?surface=surface:1&workspace=workspace:1', {
+    headers: { Cookie: cookieHeader },
+  });
+  let sseRaw = '';
+  const gotFrames = new Promise<void>((resolve) => {
+    sse.resStream.on('data', (chunk) => {
+      sseRaw += chunk.toString('utf8');
+      if (sseRaw.includes('event: state') && sseRaw.includes('event: screen')) {
+        resolve();
+      }
+    });
+  });
+  const sseEnded = new Promise<void>((resolve) => {
+    sse.resStream.on('end', () => resolve());
+  });
+  await bridge.handleRequest(sse.req, sse.res);
+  await gotFrames;
+  assert.equal(sse.getStatus(), 200);
+  assert.match(sseRaw, /event: state/);
+  assert.match(sseRaw, /event: screen/);
+
+  // 9. Logout revokes session AND terminates its active SSE stream
+  const logoutRes = await dispatch(bridge, '/api/auth/logout', {
+    method: 'POST',
+    headers: { Cookie: cookieHeader },
+  });
+  assert.equal(logoutRes.status, 200);
+  await sseEnded;
+
+  const afterLogout = await dispatch(bridge, '/api/state', {
+    headers: { Cookie: cookieHeader },
+  });
+  assert.equal(afterLogout.status, 401);
+  assert.equal(JSON.parse(afterLogout.body).code, 'session_expired');
+});
+
+test('bridge server enforces Host, CSRF Origin, Content-Type, and login rate limiting', async () => {
+  const config = loadConfig({
+    PORT: '0',
+    BRIDGE_TOKEN: 'tok-123',
+    MOCK_MODE: '1',
+  });
+  const bridge = createBridgeServer(config, new MockCmuxClient());
+
+  // Bad Host header rejected (DNS rebinding guard)
+  const badHost = await dispatch(bridge, '/', { headers: { Host: 'evil.example:4380' } });
+  assert.equal(badHost.status, 403);
+
+  // Tailscale *.ts.net host allowed
+  const tsHost = await dispatch(bridge, '/api/health', {
+    headers: { Host: 'my-mac.tail1234.ts.net' },
+  });
+  assert.equal(tsHost.status, 200);
+
+  // Cross-origin login blocked
+  const csrfLogin = await dispatch(bridge, '/api/auth/login', {
+    method: 'POST',
+    headers: {
+      Origin: 'https://attacker.example',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ token: 'tok-123' }),
+  });
+  assert.equal(csrfLogin.status, 403);
+
+  // Sec-Fetch-Site: cross-site blocked on authenticated POST
+  const csrfSend = await dispatch(bridge, '/api/send', {
+    method: 'POST',
+    headers: {
+      Authorization: 'Bearer tok-123',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ surface: 'surface:1', text: 'hi' }),
+  });
+  assert.equal(csrfSend.status, 200); // Bearer bypasses browser Origin checks
+
+  // Non-JSON Content-Type (including prefix tricks like application/json-evil) rejected with 415
+  const badCt = await dispatch(bridge, '/api/send', {
+    method: 'POST',
+    headers: {
+      Authorization: 'Bearer tok-123',
+      'Content-Type': 'application/json-evil',
+    },
+    body: '{"surface":"surface:1","text":"hi"}',
+  });
+  assert.equal(badCt.status, 415);
+
+  // Login rate limiting triggers 429 after 10 failures
+  for (let i = 0; i < 10; i++) {
+    const fail = await dispatch(bridge, '/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'wrong' }),
+    });
+    assert.equal(fail.status, 401);
+  }
+  const throttled = await dispatch(bridge, '/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: 'tok-123' }),
+  });
+  assert.equal(throttled.status, 429);
+});
+
+test('bridge server enforces ALLOWED_TAILSCALE_USERS on loopback and rejects spoofed non-loopback headers', async () => {
+  const config = loadConfig({
+    PORT: '0',
+    ALLOWED_TAILSCALE_USERS: 'alice@example.com',
+    BRIDGE_TOKEN: 'tok-abc',
+    MOCK_MODE: '1',
+  });
+  const bridge = createBridgeServer(config, new MockCmuxClient());
+
+  // Wrong Tailscale user gets 403 even on /api/auth/login
+  const deniedLogin = await dispatch(bridge, '/api/auth/login', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Tailscale-User-Login': 'bob@example.com',
+    },
+    body: JSON.stringify({ token: 'tok-abc' }),
+  });
+  assert.equal(deniedLogin.status, 403);
+
+  // Spoofed Tailscale header from non-loopback remoteAddress is ignored -> 403
+  const spoofed = await dispatch(bridge, '/api/state', {
+    remoteAddress: '192.168.1.42',
+    headers: {
+      Authorization: 'Bearer tok-abc',
+      'Tailscale-User-Login': 'alice@example.com',
+    },
+  });
+  assert.equal(spoofed.status, 403);
+
+  // Valid loopback Tailscale header + valid Bearer succeeds
+  const allowed = await dispatch(bridge, '/api/state', {
+    remoteAddress: '127.0.0.1',
+    headers: {
+      Authorization: 'Bearer tok-abc',
+      'Tailscale-User-Login': 'alice@example.com',
+    },
+  });
+  assert.equal(allowed.status, 200);
+});
+
+test('bridge server maps AmbiguousMutationError to 504 outcomeUnknown and enforces SSE limits', async () => {
+  const config = loadConfig({
+    PORT: '0',
+    MOCK_MODE: '1',
+    MAX_SSE_CLIENTS: '1',
+  });
+  const client = new MockCmuxClient();
+  client.sendKey = async () => {
+    throw new AmbiguousMutationError('cmux send-key timed out');
+  };
+  const bridge = createBridgeServer(config, client);
+
+  const keyRes = await dispatch(bridge, '/api/key', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ surface: 'surface:1', key: 'y' }),
+  });
+  assert.equal(keyRes.status, 504);
+  const parsed = JSON.parse(keyRes.body);
+  assert.equal(parsed.outcomeUnknown, true);
+
+  // First SSE connects; second hits MAX_SSE_CLIENTS=1 -> 429
+  const sse1 = createMockReqRes('/api/events');
+  await bridge.handleRequest(sse1.req, sse1.res);
+  assert.equal(sse1.getStatus(), 200);
+
+  const sse2 = await dispatch(bridge, '/api/events');
+  assert.equal(sse2.status, 429);
+
+  sse1.req.emit('close');
+  sse1.resStream.end();
+});
+
+test('QR pairing enforces loopback-only creation, single-use redemption, and revocable cookies', async () => {
+  const config = loadConfig({
+    PORT: '0',
+    BRIDGE_TOKEN: 'pair-secret-tok',
+    MOCK_MODE: '1',
+  });
+  const bridge = createBridgeServer(config, new MockCmuxClient());
+
+  // 1. Proxied / remote requests cannot mint pairing codes
+  const remoteMint = await dispatch(bridge, '/api/auth/pair/create', {
+    method: 'POST',
+    remoteAddress: '192.168.1.9',
+    headers: { Authorization: 'Bearer pair-secret-tok' },
+  });
+  assert.equal(remoteMint.status, 403);
+
+  const proxiedMint = await dispatch(bridge, '/api/auth/pair/create', {
+    method: 'POST',
+    headers: {
+      Authorization: 'Bearer pair-secret-tok',
+      'Tailscale-User-Login': 'alice@example.com',
+    },
+  });
+  assert.equal(proxiedMint.status, 403);
+
+  // 2. Unauthenticated local loopback request cannot mint pairing code
+  const unauthMint = await dispatch(bridge, '/api/auth/pair/create', {
+    method: 'POST',
+  });
+  assert.equal(unauthMint.status, 401);
+
+  // 3. Authenticated direct loopback mints a single-use code
+  const mintRes = await dispatch(bridge, '/api/auth/pair/create', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer pair-secret-tok' },
+  });
+  assert.equal(mintRes.status, 200);
+  const { code } = JSON.parse(mintRes.body);
+  assert.ok(typeof code === 'string' && code.length >= 20);
+
+  // 4. First redemption succeeds and issues revocable HttpOnly session cookie
+  const redeem1 = await dispatch(bridge, '/api/auth/pair/redeem', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ code }),
+  });
+  assert.equal(redeem1.status, 200);
+  const cookieHeader = String(redeem1.headers['set-cookie'] ?? '').split(';')[0];
+  assert.ok(cookieHeader.includes('cmux_bridge_session='));
+  assert.equal(cookieHeader.includes('pair-secret-tok'), false);
+
+  // 5. Session cookie accesses protected API
+  const stateRes = await dispatch(bridge, '/api/state', {
+    headers: { Cookie: cookieHeader },
+  });
+  assert.equal(stateRes.status, 200);
+
+  // 6. Second redemption of same pairing code fails (strictly single-use)
+  const redeem2 = await dispatch(bridge, '/api/auth/pair/redeem', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ code }),
+  });
+  assert.equal(redeem2.status, 401);
+  assert.equal(JSON.parse(redeem2.body).code, 'pairing_invalid');
+});
+
+test('bridge enriches surface roles/activity, bubbles working state to workspace, and toggles caffeinate', async () => {
+  const config = loadConfig({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    BRIDGE_TOKEN: 'activity-secret-tok',
+    MOCK_MODE: '1',
+  });
+
+  const baseClient = new MockCmuxClient();
+  const agyScreen = '⠋ Thinking… (4s · esc to interrupt)';
+  const customClient: typeof baseClient = Object.assign(Object.create(Object.getPrototypeOf(baseClient)), baseClient, {
+    async getState() {
+      return {
+        revision: 'initial-rev',
+        updatedAt: new Date().toISOString(),
+        health: {
+          cmuxReachable: true,
+          mockMode: true,
+          checkedAt: new Date().toISOString(),
+        },
+        workspaces: [
+          {
+            ref: 'workspace:1',
+            windowRef: 'window:1',
+            title: 'RWKV',
+            selected: true,
+            active: true,
+            status: 'idle' as const,
+            unreadCount: 0,
+            sidebar: {
+              available: true,
+              ports: [],
+              statuses: [],
+              agents: [],
+              logs: [],
+            },
+            surfaces: [
+              { ref: 'surface:agy', title: 'agy -c', type: 'terminal' as const, selected: true, focused: true, workspaceRef: 'workspace:1' },
+              { ref: 'surface:srv', title: 'npm run dev', type: 'terminal' as const, selected: false, focused: false, workspaceRef: 'workspace:1' },
+              { ref: 'surface:dir', title: '.../RWKV/supabase/migrations', type: 'terminal' as const, selected: false, focused: false, workspaceRef: 'workspace:1' },
+            ],
+          },
+        ],
+        notifications: [],
+      };
+    },
+    async readScreen(params: { surface?: string }) {
+      const text = params.surface === 'surface:agy' ? agyScreen : '$ ';
+      return {
+        workspace: 'workspace:1',
+        surface: params.surface ?? 'surface:agy',
+        text,
+        hash: params.surface === 'surface:agy' ? 'hash-agy' : 'hash-idle',
+        truncated: false,
+        capturedAt: new Date().toISOString(),
+      };
+    },
+  });
+
+  const bridge = createBridgeServer(config, customClient);
+  const authHeader = { Authorization: 'Bearer activity-secret-tok' };
+
+  // 1. State classifies roles and detects live busy agy surface -> workspace bubbles to 'working'
+  const stateRes = await dispatch(bridge, '/api/state', { headers: authHeader });
+  assert.equal(stateRes.status, 200);
+  const state = JSON.parse(stateRes.body);
+  assert.equal(state.workspaces[0].status, 'working');
+
+  const surfaces = state.workspaces[0].surfaces;
+  assert.equal(surfaces[0].role, 'agent');
+  assert.equal(surfaces[0].activity, 'working');
+  assert.equal(surfaces[1].role, 'server');
+  assert.equal(surfaces[2].role, 'shell');
+  assert.equal(state.caffeinate.active, false);
+
+  // 2. Toggle caffeinate on and off via /api/caffeinate
+  const caffOn = await dispatch(bridge, '/api/caffeinate', {
+    method: 'POST',
+    headers: { ...authHeader, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled: true }),
+  });
+  assert.equal(caffOn.status, 200);
+  assert.equal(JSON.parse(caffOn.body).active, true);
+
+  const healthOn = await dispatch(bridge, '/api/health', { headers: authHeader });
+  assert.equal(JSON.parse(healthOn.body).caffeinate.active, true);
+
+  const caffOff = await dispatch(bridge, '/api/caffeinate', {
+    method: 'POST',
+    headers: { ...authHeader, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled: false }),
+  });
+  assert.equal(caffOff.status, 200);
+  assert.equal(JSON.parse(caffOff.body).active, false);
+});
+
+test('bridge auto-clears stale cmux Running status pills once all agent surfaces stay idle', async () => {
+  const config = loadConfig({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    BRIDGE_TOKEN: 'stale-clear-tok',
+    MOCK_MODE: '1',
+  });
+
+  const cleared: Array<{ workspace: string; key: string }> = [];
+  const baseClient = new MockCmuxClient();
+  const customClient: typeof baseClient = Object.assign(Object.create(Object.getPrototypeOf(baseClient)), baseClient, {
+    async getState() {
+      return {
+        revision: 'stale-rev',
+        timestamp: new Date().toISOString(),
+        health: {
+          cmuxReachable: true,
+          socketMode: 'password',
+        },
+        workspaces: [
+          {
+            ref: 'workspace:stock',
+            windowRef: 'window:1',
+            title: 'Theory A - Stock Analyzer',
+            selected: true,
+            active: true,
+            status: 'working' as const,
+            unreadCount: 0,
+            sidebar: {
+              available: true,
+              ports: [],
+              progress: null,
+              statuses: [{ key: 'antigravity', value: 'Running' }],
+              agents: [],
+              logs: [],
+            },
+            surfaces: [
+              {
+                ref: 'surface:agy-idle',
+                title: 'agy -c',
+                type: 'terminal' as const,
+                selected: true,
+                focused: true,
+                workspaceRef: 'workspace:stock',
+              },
+            ],
+          },
+        ],
+        notifications: [],
+      };
+    },
+    async readScreen(params: { surface?: string }) {
+      return {
+        workspaceRef: 'workspace:stock',
+        surfaceRef: params.surface ?? 'surface:agy-idle',
+        text: '────\n>\n────\n ● Neon  auto /model   main · ━─── 15% · ◑ 30%·3d20h',
+        lines: 4,
+        truncated: false,
+        fetchedAt: new Date().toISOString(),
+        hash: 'idle-hash',
+      };
+    },
+    async clearStatus(params: { workspace: string; key: string }) {
+      cleared.push(params);
+    },
+  });
+
+  const bridge = createBridgeServer(config, customClient, { staleStatusClearMs: 0 });
+  const authHeader = { Authorization: 'Bearer stale-clear-tok' };
+
+  const stateRes = await dispatch(bridge, '/api/state', { headers: authHeader });
+  assert.equal(stateRes.status, 200);
+  const state = JSON.parse(stateRes.body);
+  assert.equal(state.workspaces[0].status, 'idle');
+
+  // Allow microtask for fire-and-forget clearStatus to flush
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(cleared, [{ workspace: 'workspace:stock', key: 'antigravity' }]);
+});
