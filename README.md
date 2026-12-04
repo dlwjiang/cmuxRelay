@@ -10,7 +10,7 @@
 
 <br />
 
-<img src="docs/assets/relay-hero.jpg" alt="Relay — iPhone PWA and macOS menu bar app" width="100%" />
+<img src="docs/assets/relay-hero.png" alt="Relay — iPhone PWA light and dark mode screenshots" width="100%" />
 
 </div>
 
