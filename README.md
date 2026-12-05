@@ -6,7 +6,7 @@
 
 **Monitor and steer local `cmux` coding agents from your iPhone over Tailscale.**
 
-[Install](#install) &nbsp;·&nbsp; [How It Works](#how-it-works) &nbsp;·&nbsp; [Configuration](#configuration)
+[Install](#install) &nbsp;·&nbsp; [Scope & Tradeoffs](#scope--tradeoffs) &nbsp;·&nbsp; [How It Works](#how-it-works) &nbsp;·&nbsp; [Configuration](#configuration)
 
 <br />
 
@@ -16,7 +16,7 @@
 
 <br />
 
-Relay runs a zero-dependency Node bridge and a small Swift menu bar app on your Mac, exposing your local `cmux` workspaces as an installable iOS PWA over your private Tailnet. No cloud relay, no third-party servers, no `node_modules`.
+Relay is a private iPhone remote for the `cmux` workspaces already open on your Mac—not a replacement terminal or a cloud agent harness. It runs a zero-dependency Node bridge and a small Swift menu bar app locally, exposing your sessions as an installable iOS PWA over Tailscale with no cloud relay and no `node_modules`.
 
 ---
 
@@ -47,6 +47,21 @@ npm run start:mock
 * **Live activity detection:** Probes agent terminals directly (spinners, output deltas, prompt signatures) so busy sessions show up accurately even when CLI hooks miss, and clears stale `Running` states automatically.
 * **Built for terminal scrollback:** Pull **up** at the bottom of a terminal to refresh without scrolling to the top, pinch to resize terminal text, and toggle macOS `caffeinate` from your phone so unattended runs don't sleep.
 * **Readable plain-text screens:** Client-side semantic highlighting colors model names, effort/mode tokens (`high`, `xhigh`, `auto`, `plan`, `yolo`), slash commands, status markers, and git diff hunks without shifting monospace columns.
+
+---
+
+## Scope & Tradeoffs
+
+Relay is built for one specific workflow: you already live in `cmux` on macOS, run multiple CLI coding agents (`claude`, `codex`, `agy`, `gemini`, etc.) across workspaces, and want a fast, private way to check on them and reply from your phone without changing how you work at your desk.
+
+**Why Relay**
+* **Zero workflow migration:** Attaches directly to your existing `cmux` workspaces and panes—no switching terminals, no wrapping commands, and no moving agents into a separate harness.
+* **Agent-agnostic & private:** Works with any CLI running in a `cmux` surface over your own Tailnet, with zero cloud relays and zero npm dependencies.
+
+**Intentional limitations (and when to use something else)**
+* **Not a full PTY emulator:** `cmux` exposes plain-text screen captures (`read-screen` strips ANSI), which Relay augments with client-side highlighting. That's great for reading and steering coding agents, but not for interactive TUIs like `vim` or `htop`. If you want a native `libghostty` terminal with true PTY fidelity, detached sessions, and a native iOS app, use **Rex**.
+* **PWA, not a native App Store app:** Installs from Safari with no build or App Store friction, but doesn't provide native iOS lock-screen push notifications or structured worktree/PR diff UIs. If you want an agent control plane with worktrees, structured reviews, or native mobile push, look at **T3 Code** or **Happy**.
+* **macOS + `cmux` + Tailscale only:** Sessions live inside your running `cmux` instance on macOS (no Linux host or headless server). If you don't use `cmux` and want raw browser PTY access to individual commands, look at **VibeTunnel**; if you only use Claude Code and prefer an official hosted relay, use **Claude Remote Control**.
 
 ---
 
