@@ -1,5 +1,6 @@
 const $ = (id) => document.getElementById(id);
 
+const UI_VERSION = 'v28';
 const VALID_THEMES = ['light', 'dark'];
 const THEME_COLORS = {
   light: '#f5f7fb',
@@ -39,6 +40,8 @@ const appState = {
   selectionGen: 0,
   sseGen: 0,
   sseClientId: null,
+  bridgeVersion: null,
+  bridgeVersionObserved: false,
   bridgeEpoch: null,
   selectAbortController: null,
   screenConfirmedFor: null,
@@ -119,6 +122,8 @@ const els = {
   deckPtr: $('deck-ptr'),
   deckLoading: $('deck-loading'),
   deckLoadingText: $('deck-loading-text'),
+  deckVersion: $('deck-version'),
+  authVersion: $('auth-version'),
   surfaceView: $('surface-view'),
   pushToggleBtn: $('push-toggle-btn'),
   awakeToggleBtn: $('awake-toggle-btn'),
@@ -275,14 +280,26 @@ function isSessionLive() {
   return appState.connectionStatus === 'ok' && appState.connectionText === 'Live';
 }
 
+function isConnectionBreathing(status, text) {
+  if (status === 'ok' && text === 'Live') return false;
+  if (status === 'warn') return true; // Reconnecting, Stale
+  return text === 'Connecting' || text === 'Syncing' || text === 'Reconnecting';
+}
+
 function setConnection(status, text) {
   appState.connectionStatus = status;
   appState.connectionText = text;
+  const breathing = isConnectionBreathing(status, text);
+  const warnTone = status === 'warn';
   const dot = els.connPill.querySelector('.dot');
   if (dot) dot.className = `dot dot-${status}`;
   els.connText.textContent = text;
+  els.connPill.classList.toggle('is-connecting', breathing);
+  els.connPill.classList.toggle('is-connecting-warn', breathing && warnTone);
   if (els.deckView) {
     els.deckView.classList.toggle('deck-offline', !isSessionLive());
+    els.deckView.classList.toggle('deck-connecting', breathing);
+    els.deckView.classList.toggle('deck-connecting-warn', breathing && warnTone);
   }
   if (!appState.snapshot && els.deckLoading && els.deckLoadingText) {
     if (status === 'error') {
@@ -339,6 +356,80 @@ function handleBridgeEpoch(epoch) {
     syncControlLockState();
   }
   appState.bridgeEpoch = epoch;
+}
+
+function parseVersionNumber(v) {
+  if (typeof v !== 'string') return null;
+  const m = /^v(\d+)$/i.exec(v.trim());
+  return m ? Number.parseInt(m[1], 10) : null;
+}
+
+function updateBridgeVersion(version) {
+  appState.bridgeVersionObserved = true;
+  appState.bridgeVersion = typeof version === 'string' && version.trim() ? version.trim() : null;
+  renderVersionFooter();
+}
+
+function renderVersionFooter() {
+  const uiVer = UI_VERSION;
+  const bridgeVer = appState.bridgeVersion;
+  let label = `Relay ${uiVer}`;
+  let mismatch = false;
+  let updatable = false;
+
+  if (appState.bridgeVersionObserved) {
+    if (bridgeVer && bridgeVer === uiVer) {
+      label = `Relay ${uiVer} · Bridge ${bridgeVer}`;
+    } else if (!bridgeVer) {
+      label = `UI ${uiVer} · Bridge <${uiVer} — restart bridge`;
+      mismatch = true;
+    } else {
+      const uiNum = parseVersionNumber(uiVer);
+      const brNum = parseVersionNumber(bridgeVer);
+      mismatch = true;
+      if (uiNum !== null && brNum !== null && brNum > uiNum) {
+        label = `UI ${uiVer} · Bridge ${bridgeVer} — tap to update`;
+        updatable = true;
+      } else if (uiNum !== null && brNum !== null && brNum < uiNum) {
+        label = `UI ${uiVer} · Bridge ${bridgeVer} — restart bridge`;
+      } else {
+        label = `UI ${uiVer} · Bridge ${bridgeVer} — tap to reload`;
+        updatable = true;
+      }
+    }
+  }
+
+  if (els.deckVersion) {
+    els.deckVersion.textContent = label;
+    els.deckVersion.classList.toggle('is-mismatch', mismatch);
+    els.deckVersion.classList.toggle('is-updatable', updatable);
+    els.deckVersion.title = updatable
+      ? 'Tap to clear cached UI and reload'
+      : mismatch
+        ? 'Restart Relay bridge on your Mac to match UI version'
+        : `UI ${uiVer}${bridgeVer ? ` · Bridge ${bridgeVer}` : ''}`;
+  }
+  if (els.authVersion) {
+    els.authVersion.textContent = label;
+  }
+}
+
+async function reloadFreshApp() {
+  try {
+    if ('serviceWorker' in navigator) {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      await Promise.all(regs.map((r) => r.update().catch(() => {})));
+    }
+    if ('caches' in window) {
+      const keys = await caches.keys();
+      await Promise.all(
+        keys.filter((k) => k.startsWith('cmux-remote-')).map((k) => caches.delete(k))
+      );
+    }
+  } catch {
+    // best-effort cache clear
+  }
+  window.location.reload();
 }
 
 function showForbidden(reason) {
@@ -799,7 +890,15 @@ function syncControlLockState() {
 
   if (els.detailConnPill && els.detailConnText) {
     const showDetailPill = Boolean(appState.selectedSurface) && lock.locked;
+    const detailBreathing = showDetailPill && lock.spinner;
+    const detailWarn = detailBreathing && lock.tone === 'warn';
     els.detailConnPill.classList.toggle('hidden', !showDetailPill);
+    els.detailConnPill.classList.toggle('is-connecting', detailBreathing);
+    els.detailConnPill.classList.toggle('is-connecting-warn', detailWarn);
+    if (els.surfaceView) {
+      els.surfaceView.classList.toggle('surface-connecting', detailBreathing);
+      els.surfaceView.classList.toggle('surface-connecting-warn', detailWarn);
+    }
     if (showDetailPill) {
       const dot = els.detailConnPill.querySelector('.dot');
       if (dot) dot.className = `dot ${lock.dotClass}`;
@@ -1536,6 +1635,7 @@ function renderSnapshot(snapshot, options = {}) {
   const fromCache = options.fromCache === true;
   if (!fromCache) {
     handleBridgeEpoch(snapshot.bridgeEpoch);
+    updateBridgeVersion(snapshot.bridgeVersion);
   }
   appState.snapshot = snapshot;
   rebuildNotificationIndex(snapshot);
@@ -2953,6 +3053,9 @@ async function probeAuthOnStreamError() {
   try {
     const res = await fetch('/api/health', { credentials: 'same-origin' });
     const data = await res.json().catch(() => ({}));
+    if (res.ok || data.bridgeVersion || data.bridgeEpoch) {
+      updateBridgeVersion(data.bridgeVersion);
+    }
     if (res.status === 403 || data.authCode === 'forbidden_user') {
       showForbidden(data.error);
       return;
@@ -3053,6 +3156,7 @@ function connectStream() {
       const payload = JSON.parse(ev.data);
       appState.sseClientId = payload.clientId || null;
       handleBridgeEpoch(payload.bridgeEpoch);
+      updateBridgeVersion(payload.bridgeVersion);
       if (typeof payload.authRequired === 'boolean') {
         appState.authRequired = payload.authRequired;
         els.logoutBtn.classList.toggle('hidden', !appState.authRequired);
@@ -3490,6 +3594,7 @@ function autoResizeTextarea() {
 }
 
 async function bootstrap() {
+  renderVersionFooter();
   renderPushButton();
 
   // Handle one-scan QR pairing (?pair=...) and notification deep-links (?workspace=...&surface=...)
@@ -4819,5 +4924,14 @@ window.addEventListener('pageshow', (e) => {
     connectStream();
   }
 });
+
+if (els.deckVersion) {
+  els.deckVersion.addEventListener('click', () => {
+    if (els.deckVersion.classList.contains('is-updatable')) {
+      showToast('Updating Relay UI…');
+      void reloadFreshApp();
+    }
+  });
+}
 
 void bootstrap();

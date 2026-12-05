@@ -2,10 +2,34 @@ import crypto from 'node:crypto';
 import { stripAnsi } from './brief.ts';
 import type { AgentActivityState, SidebarMetadata, SurfaceRole, SurfaceSummary } from './types.ts';
 
+const HORIZONTAL_RULE_RE = /^[─━═\-_]{8,}$/;
+const AGENT_MODEL_FOOTER_RE = /^[●◆◉○◈◇]\s+\S+.*\/model\b/i;
+const AGENT_QUOTA_BAR_RE = /[◐◑◒◓◔◕]\s*\d+%/;
+const AGENT_CONTEXT_BAR_RE = /^[a-zA-Z0-9._/-]+\s*[·•]\s*[━─\-]{3,}\s*\d+%/;
+const SHORTCUTS_HINT_RE = /^(?:\?\s*for shortcuts\b|shift\+tab to cycle\b|alt\+m to cycle\b)/i;
+
+/**
+ * Match volatile agent CLI status-bar / decorative footer lines (dividers,
+ * model/context/quota bars, shortcut hints) that can redraw or tick while an
+ * agent is completely idle.
+ */
+export function isVolatileFooterLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed) return true;
+  return (
+    HORIZONTAL_RULE_RE.test(trimmed) ||
+    AGENT_MODEL_FOOTER_RE.test(trimmed) ||
+    AGENT_QUOTA_BAR_RE.test(trimmed) ||
+    AGENT_CONTEXT_BAR_RE.test(trimmed) ||
+    SHORTCUTS_HINT_RE.test(trimmed)
+  );
+}
+
 /**
  * Extract a canonical fixed tail from terminal text so activity change-detection
  * compares identical trailing windows regardless of whether the sample came from
- * a 35-line probe or a 200-line full screen capture.
+ * a 35-line probe or a 200-line full screen capture, ignoring volatile idle footer
+ * redraws (quota countdowns, dividers, shortcut hints).
  */
 export function canonicalActivityTail(rawText: string, maxLines = 24): string {
   const clean = stripAnsi(rawText || '').replace(/\r/g, '');
@@ -13,7 +37,7 @@ export function canonicalActivityTail(rawText: string, maxLines = 24): string {
   const nonEmpty: string[] = [];
   for (let i = lines.length - 1; i >= 0 && nonEmpty.length < maxLines; i--) {
     const trimmed = lines[i].trimEnd();
-    if (trimmed.trim().length > 0) {
+    if (trimmed.trim().length > 0 && !isVolatileFooterLine(trimmed)) {
       nonEmpty.push(trimmed);
     }
   }
@@ -93,19 +117,23 @@ export function detectTerminalActivity(
     return options.recentlyChanged ? 'working' : 'idle';
   }
 
-  const tail12 = lines.slice(-12);
-  const tail6 = lines.slice(-6);
-  const lastLine = lines[lines.length - 1] ?? '';
+  const contentLines = lines.filter((line) => !isVolatileFooterLine(line));
+  const rawTail6 = lines.slice(-6);
+  const contentTail6 = contentLines.slice(-6);
+  const activeTail = contentTail6.length > 0 ? [...new Set([...contentTail6, ...rawTail6])] : rawTail6;
+  const lastContentLine = contentLines[contentLines.length - 1] ?? lines[lines.length - 1] ?? '';
 
   // Active spinner or explicit working status bar takes top priority
-  if (tail6.some((line) => SPINNER_RE.test(line))) {
+  // Scanning contentTail6 ensures wrapped thinking/tool lines above a multi-line CLI footer
+  // (dividers + prompt + model/quota status bars) are never pushed out of the detection window.
+  if (activeTail.some((line) => SPINNER_RE.test(line))) {
     return 'working';
   }
-  if (tail6.some((line) => INTERRUPT_HINT_RE.test(line) || PROGRESS_LINE_RE.test(line))) {
+  if (activeTail.some((line) => INTERRUPT_HINT_RE.test(line) || PROGRESS_LINE_RE.test(line))) {
     return 'working';
   }
   if (
-    tail6.some(
+    activeTail.some(
       (line) =>
         ELAPSED_TIMER_RE.test(line) &&
         !COMPLETED_TIMER_RE.test(line) &&
@@ -116,8 +144,12 @@ export function detectTerminalActivity(
     return 'working';
   }
 
-  // Explicit interactive confirmation / selection prompt near bottom
-  if (tail12.some((line) => NEEDS_INPUT_RE.test(line))) {
+  // Explicit interactive confirmation / selection prompt near bottom.
+  // If sitting at an empty bare prompt (`>`, `❯`, `$`), only check the 2 lines immediately
+  // preceding it so old already-answered approval prompts in scrollback don't flap needs_input.
+  const isAtBarePrompt = IDLE_PROMPT_RE.test(lastContentLine);
+  const needsInputWindow = isAtBarePrompt ? contentLines.slice(-3, -1) : contentLines.slice(-12);
+  if (needsInputWindow.some((line) => NEEDS_INPUT_RE.test(line))) {
     return 'needs_input';
   }
 
@@ -126,7 +158,7 @@ export function detectTerminalActivity(
     return 'working';
   }
 
-  if (IDLE_PROMPT_RE.test(lastLine)) {
+  if (isAtBarePrompt) {
     return 'idle';
   }
 

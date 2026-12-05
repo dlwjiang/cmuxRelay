@@ -203,6 +203,7 @@ body {
   position: sticky;
   top: 0;
   z-index: 20;
+  overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -212,6 +213,45 @@ body {
   backdrop-filter: blur(18px);
   -webkit-backdrop-filter: blur(18px);
   border-bottom: 1px solid var(--border);
+}
+
+#deck-view.deck-connecting .topbar::after,
+#surface-view.surface-connecting .topbar-detail::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 42%;
+  height: 2px;
+  border-radius: 2px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--accent) 82%, transparent) 50%,
+    transparent 100%
+  );
+  will-change: transform;
+  animation: conn-bar-sweep 1.55s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  pointer-events: none;
+}
+
+#deck-view.deck-connecting.deck-connecting-warn .topbar::after,
+#surface-view.surface-connecting.surface-connecting-warn .topbar-detail::after {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--warn) 85%, transparent) 50%,
+    transparent 100%
+  );
+}
+
+@keyframes conn-bar-sweep {
+  0% {
+    transform: translate3d(-110%, 0, 0);
+  }
+  100% {
+    transform: translate3d(260%, 0, 0);
+  }
 }
 
 .brand {
@@ -249,6 +289,84 @@ body {
   font-weight: 500;
   line-height: 1;
   color: var(--ink-secondary);
+  transition: background 0.2s ease, border-color 0.2s ease, color 0.2s ease;
+}
+
+.conn-pill.is-connecting,
+.detail-conn-pill.is-connecting {
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--border));
+  background: color-mix(in srgb, var(--accent-soft) 55%, var(--surface));
+  color: var(--accent);
+  animation: conn-pill-breathe 1.9s ease-in-out infinite;
+}
+
+.conn-pill.is-connecting.is-connecting-warn,
+.detail-conn-pill.is-connecting.is-connecting-warn {
+  border-color: color-mix(in srgb, var(--warn) 42%, var(--border));
+  background: color-mix(in srgb, var(--warn-soft) 60%, var(--surface));
+  color: var(--warn-text);
+}
+
+.conn-pill.is-connecting .dot,
+.detail-conn-pill.is-connecting .dot {
+  position: relative;
+  background: var(--accent);
+  animation: conn-dot-breathe 1.45s ease-in-out infinite;
+}
+
+.conn-pill.is-connecting.is-connecting-warn .dot,
+.detail-conn-pill.is-connecting.is-connecting-warn .dot {
+  background: var(--warn);
+}
+
+.conn-pill.is-connecting .dot::after,
+.detail-conn-pill.is-connecting .dot::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: currentColor;
+  color: var(--accent);
+  opacity: 0.55;
+  animation: conn-dot-sonar 1.45s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.conn-pill.is-connecting.is-connecting-warn .dot::after,
+.detail-conn-pill.is-connecting.is-connecting-warn .dot::after {
+  color: var(--warn);
+}
+
+@keyframes conn-pill-breathe {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.72;
+  }
+}
+
+@keyframes conn-dot-breathe {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  50% {
+    transform: scale(0.8);
+    opacity: 0.65;
+  }
+}
+
+@keyframes conn-dot-sonar {
+  0% {
+    transform: scale(1);
+    opacity: 0.55;
+  }
+  100% {
+    transform: scale(2.6);
+    opacity: 0;
+  }
 }
 
 .topbar-actions {
@@ -859,6 +977,21 @@ button {
 #deck-view.deck-offline .team-row,
 #deck-view.deck-offline .attention-card {
   opacity: 0.6;
+}
+
+#deck-view.deck-connecting .team-row,
+#deck-view.deck-connecting .attention-card {
+  animation: deck-breathe 2.1s ease-in-out infinite;
+}
+
+@keyframes deck-breathe {
+  0%,
+  100% {
+    opacity: 0.56;
+  }
+  50% {
+    opacity: 0.78;
+  }
 }
 
 #deck-view.deck-offline .team-row:active {
@@ -2865,8 +2998,81 @@ button {
   animation: termLineGlideIn 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.auth-hint {
+  margin: 12px 0 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+  text-align: center;
+}
+
+.auth-version {
+  margin: 10px 0 0;
+  font-size: 11px;
+  color: var(--muted);
+  opacity: 0.72;
+  text-align: center;
+}
+
+.deck-footer {
+  display: flex;
+  justify-content: center;
+  padding: 14px 0 6px;
+}
+
+.deck-version {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  opacity: 0.72;
+  font-size: 11px;
+  line-height: 1.3;
+  padding: 4px 10px;
+  border-radius: 999px;
+  cursor: default;
+  transition: opacity 0.16s ease, background 0.16s ease, border-color 0.16s ease;
+}
+
+.deck-version.is-mismatch {
+  opacity: 1;
+  color: var(--warn);
+  background: rgba(245, 158, 11, 0.1);
+  border-color: rgba(245, 158, 11, 0.28);
+}
+
+.deck-version.is-updatable {
+  cursor: pointer;
+}
+
+.deck-version.is-updatable:active {
+  transform: scale(0.98);
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .term-line.is-wave-glide {
+  .term-line.is-wave-glide,
+  .conn-pill.is-connecting,
+  .detail-conn-pill.is-connecting,
+  .conn-pill.is-connecting .dot,
+  .detail-conn-pill.is-connecting .dot,
+  .conn-pill.is-connecting .dot::after,
+  .detail-conn-pill.is-connecting .dot::after,
+  #deck-view.deck-connecting .topbar::after,
+  #surface-view.surface-connecting .topbar-detail::after,
+  #deck-view.deck-connecting .team-row,
+  #deck-view.deck-connecting .attention-card {
     animation: none;
   }
 }

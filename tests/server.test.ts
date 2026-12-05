@@ -9,6 +9,7 @@ import { loadConfig, validateStartupConfig } from '../src/config.ts';
 import { MockCmuxClient } from '../src/mock-cmux.ts';
 import { createBridgeServer, type BridgeServer } from '../src/server.ts';
 import { AmbiguousMutationError } from '../src/types.ts';
+import { BRIDGE_VERSION } from '../src/version.ts';
 
 interface InMemoryResponse {
   status: number;
@@ -729,4 +730,267 @@ test('GET /api/fs/dirs lists and filters subdirectories safely with auth enforce
   } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test('sessions persist across bridge restarts, invalidate on token rotation, and honor logout', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'relay-session-persist-'));
+  const sessionPath = path.join(tmpDir, 'sessions.json');
+  try {
+    const config1 = loadConfig({
+      HOST: '127.0.0.1',
+      PORT: '0',
+      BRIDGE_TOKEN: 'stable-bridge-token-abc',
+      MOCK_MODE: '1',
+      SESSION_STATE_PATH: sessionPath,
+    });
+    const bridge1 = createBridgeServer(config1, new MockCmuxClient());
+
+    const loginRes = await dispatch(bridge1, '/api/auth/login', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'http://127.0.0.1:4380',
+      },
+      body: JSON.stringify({ token: 'stable-bridge-token-abc' }),
+    });
+    assert.equal(loginRes.status, 200);
+    const setCookie = String(loginRes.headers['set-cookie'] ?? '');
+    assert.ok(setCookie.includes('cmux_bridge_session='));
+    const cookieHeader = setCookie.split(';')[0];
+
+    // Shutting down bridge1 must flush & keep persisted sessions on disk
+    await bridge1.stop();
+
+    // Persisted file must never contain the raw BRIDGE_TOKEN
+    const persistedRaw = await fs.readFile(sessionPath, 'utf8');
+    assert.equal(persistedRaw.includes('stable-bridge-token-abc'), false);
+
+    // Bridge #2 with the same BRIDGE_TOKEN accepts the existing session cookie immediately
+    const bridge2 = createBridgeServer(config1, new MockCmuxClient());
+    const health2 = await dispatch(bridge2, '/api/health', {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(health2.status, 200);
+    assert.equal(JSON.parse(health2.body).authenticated, true);
+
+    const state2 = await dispatch(bridge2, '/api/state', {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(state2.status, 200);
+
+    // Bridge #3 with a rotated BRIDGE_TOKEN automatically rejects old persisted sessions
+    const rotatedConfig = loadConfig({
+      HOST: '127.0.0.1',
+      PORT: '0',
+      BRIDGE_TOKEN: 'rotated-bridge-token-xyz',
+      MOCK_MODE: '1',
+      SESSION_STATE_PATH: sessionPath,
+    });
+    const bridge3 = createBridgeServer(rotatedConfig, new MockCmuxClient());
+    const rotatedState = await dispatch(bridge3, '/api/state', {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(rotatedState.status, 401);
+    assert.equal(JSON.parse(rotatedState.body).code, 'session_expired');
+    await bridge3.stop();
+
+    // Explicit logout on bridge2 removes the session from disk across future restarts
+    const logoutRes = await dispatch(bridge2, '/api/auth/logout', {
+      method: 'POST',
+      headers: {
+        Cookie: cookieHeader,
+        Origin: 'http://127.0.0.1:4380',
+      },
+    });
+    assert.equal(logoutRes.status, 200);
+    await bridge2.stop();
+
+    const bridge4 = createBridgeServer(config1, new MockCmuxClient());
+    const afterLogout = await dispatch(bridge4, '/api/state', {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(afterLogout.status, 401);
+    await bridge4.stop();
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('working -> idle hysteresis prevents brief pauses and short blips from flapping Done · Needs Input', async () => {
+  let wsStatus: 'working' | 'idle' = 'working';
+  let screenText = '⠋ Thinking...';
+
+  const fakeClient: import('../src/types.ts').CmuxClient = {
+    async getHealth() {
+      return { ok: true, mockMode: true, cmuxReachable: true, transport: 'mock' };
+    },
+    async getState() {
+      return {
+        revision: 'raw',
+        timestamp: new Date().toISOString(),
+        health: { ok: true, mockMode: true, cmuxReachable: true, transport: 'mock' },
+        workspaces: [
+          {
+            ref: 'workspace:1',
+            windowRef: 'window:1',
+            title: 'alpha',
+            selected: true,
+            active: true,
+            unreadCount: 0,
+            status: wsStatus,
+            sidebar: {
+              available: true,
+              ports: [],
+              statuses: [],
+              agents: [{ kind: 'agy', status: wsStatus, surfaceRef: 'surface:1' }],
+              logs: [],
+            },
+            surfaces: [
+              {
+                ref: 'surface:1',
+                title: 'agy',
+                type: 'terminal',
+                role: 'agent',
+                activity: wsStatus,
+                selected: true,
+                focused: true,
+                paneRef: 'pane:1',
+                workspaceRef: 'workspace:1',
+                windowRef: 'window:1',
+              },
+            ],
+          },
+        ],
+        notifications: [],
+      };
+    },
+    async readScreen({ surface }) {
+      return {
+        surfaceRef: surface,
+        text: screenText,
+        lines: screenText.split('\n').length,
+        truncated: false,
+        fetchedAt: new Date().toISOString(),
+        hash: 'h1',
+      };
+    },
+    async sendText() {},
+    async sendKey() {},
+    async selectWorkspace() {},
+    async newWorkspace() {
+      return { raw: 'workspace:2' };
+    },
+    async closeSurface() {},
+    async markNotificationRead() {},
+    async dismissNotification() {},
+    startEventStream() {
+      return () => {};
+    },
+  };
+
+  const config = loadConfig({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    BRIDGE_TOKEN: 'hysteresis-tok',
+    MOCK_MODE: '1',
+  });
+  const bridge = createBridgeServer(config, fakeClient, {
+    surfaceRecentChangeMs: 25,
+    workingToIdleDwellMs: 80,
+    minWorkingForDoneMs: 60,
+  });
+  const headers = { Authorization: 'Bearer hysteresis-tok' };
+
+  // Seed initial working state
+  const s0 = JSON.parse((await dispatch(bridge, '/api/state?force=1', { headers })).body);
+  assert.equal(s0.workspaces[0].status, 'working');
+  assert.equal(s0.workspaces[0].justFinished, false);
+
+  // Brief idle dip (< 80ms) must hold status='working' and NOT flash justFinished=true
+  wsStatus = 'idle';
+  screenText = 'Finished step 1.\n>';
+  await dispatch(bridge, '/api/state?force=1', { headers });
+  await new Promise((r) => setTimeout(r, 35)); // past surfaceRecentChangeMs (25ms), inside dwell (80ms)
+  const sDip = JSON.parse((await dispatch(bridge, '/api/state?force=1', { headers })).body);
+  assert.equal(sDip.workspaces[0].status, 'working');
+  assert.equal(sDip.workspaces[0].justFinished, false);
+
+  // Agent resumes working before dwell completes -> stays smoothly in working
+  wsStatus = 'working';
+  screenText = '⠙ Running next tool...';
+  const sResumed = JSON.parse((await dispatch(bridge, '/api/state?force=1', { headers })).body);
+  assert.equal(sResumed.workspaces[0].status, 'working');
+  assert.equal(sResumed.workspaces[0].justFinished, false);
+
+  // Sustained idle (>= 80ms after recent-change expires) promotes cleanly to idle + justFinished=true
+  wsStatus = 'idle';
+  screenText = 'All done.\n>';
+  await dispatch(bridge, '/api/state?force=1', { headers });
+  await new Promise((r) => setTimeout(r, 35)); // let surfaceRecentChangeMs expire -> starts dwell timer
+  const sPending = JSON.parse((await dispatch(bridge, '/api/state?force=1', { headers })).body);
+  assert.equal(sPending.workspaces[0].status, 'working');
+  assert.equal(sPending.workspaces[0].justFinished, false);
+
+  await new Promise((r) => setTimeout(r, 95)); // dwell elapsed -> confirms idle
+  const sDone = JSON.parse((await dispatch(bridge, '/api/state?force=1', { headers })).body);
+  assert.equal(sDone.workspaces[0].status, 'idle');
+  assert.equal(sDone.workspaces[0].justFinished, true);
+
+  // Dismiss to standby, then trigger a tiny transient working blip (< minWorkingForDoneMs)
+  await dispatch(bridge, '/api/notifications/read', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ workspace: 'workspace:1' }),
+  });
+
+  wsStatus = 'working';
+  screenText = '⠋ Blip...';
+  await dispatch(bridge, '/api/state?force=1', { headers });
+
+  // Immediately goes idle after < 60ms of working -> settles to idle WITHOUT popping justFinished
+  wsStatus = 'idle';
+  screenText = 'Still idle.\n>';
+  await dispatch(bridge, '/api/state?force=1', { headers });
+  await new Promise((r) => setTimeout(r, 35)); // recent-change expires (still < 60ms since working started)
+  await dispatch(bridge, '/api/state?force=1', { headers }); // starts dwell at ~35ms (< 60ms)
+  await new Promise((r) => setTimeout(r, 95)); // dwell completes
+  const sAfterBlip = JSON.parse((await dispatch(bridge, '/api/state?force=1', { headers })).body);
+  assert.equal(sAfterBlip.workspaces[0].status, 'idle');
+  assert.equal(sAfterBlip.workspaces[0].justFinished, false);
+
+  await bridge.stop();
+});
+
+test('bridge version matches PWA UI_VERSION and service worker cache version', async () => {
+  const [appJs, swJs, indexHtml] = await Promise.all([
+    fs.readFile(path.resolve('public/app.js'), 'utf8'),
+    fs.readFile(path.resolve('public/sw.js'), 'utf8'),
+    fs.readFile(path.resolve('public/index.html'), 'utf8'),
+  ]);
+
+  assert.match(appJs, new RegExp(`const UI_VERSION = '${BRIDGE_VERSION}';`));
+  assert.match(swJs, new RegExp(`const CACHE_NAME = 'cmux-remote-${BRIDGE_VERSION}';`));
+  assert.ok(indexHtml.includes(`Relay ${BRIDGE_VERSION}`));
+
+  const config = loadConfig({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    BRIDGE_TOKEN: 'ver-tok',
+    MOCK_MODE: '1',
+  });
+  const bridge = createBridgeServer(config, new MockCmuxClient());
+  const health = JSON.parse((await dispatch(bridge, '/api/health')).body);
+  assert.equal(health.bridgeVersion, BRIDGE_VERSION);
+
+  const state = JSON.parse(
+    (
+      await dispatch(bridge, '/api/state', {
+        headers: { Authorization: 'Bearer ver-tok' },
+      })
+    ).body
+  );
+  assert.equal(state.bridgeVersion, BRIDGE_VERSION);
+  assert.equal(state.health.bridgeVersion, BRIDGE_VERSION);
+
+  await bridge.stop();
 });

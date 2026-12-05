@@ -94,6 +94,7 @@ export interface HealthStatus {
   socketState?: string;
   transport?: 'socket' | 'cli' | 'mock';
   version?: string;
+  bridgeVersion?: string;
   bridgeEpoch?: string;
   observedAt?: string;
   errorCode?: HealthErrorCode;
@@ -103,6 +104,7 @@ export interface HealthStatus {
 
 export interface StateSnapshot {
   revision: string;
+  bridgeVersion?: string;
   bridgeEpoch?: string;
   timestamp: string;
   staleSince?: string;

@@ -1,15 +1,37 @@
 import crypto from 'node:crypto';
+import fsSync from 'node:fs';
+import fs from 'node:fs/promises';
 import type http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import type { AppConfig } from './config.ts';
 
 export const AUTH_COOKIE_NAME = 'cmux_bridge_session';
 
-const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+export const SESSION_TTL_MS = 90 * 24 * 60 * 60 * 1000; // 90 days (with sliding renewal)
+const SESSION_RENEW_THRESHOLD_MS = Math.floor(SESSION_TTL_MS / 2);
 const MAX_SESSIONS = 64;
 const PAIRING_TTL_MS = 2 * 60 * 1000; // 2 minutes (single-use)
 const MAX_PAIRING_CODES = 8;
 const LOGIN_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
 const LOGIN_MAX_FAILURES = 10;
+
+export function defaultSessionStatePath(): string {
+  return path.join(os.homedir(), '.local', 'state', 'cmux-remote', 'sessions.json');
+}
+
+/**
+ * One-way fingerprint binding persisted sessions to the active BRIDGE_TOKEN
+ * without ever writing the raw token to disk. Rotating BRIDGE_TOKEN automatically
+ * invalidates previously persisted sessions on next load.
+ */
+export function computeTokenFingerprint(bridgeToken: string): string {
+  return crypto
+    .createHash('sha256')
+    .update('cmux-remote-session-v1\0', 'utf8')
+    .update(bridgeToken, 'utf8')
+    .digest('hex');
+}
 
 export interface AuthResult {
   authorized: boolean;
@@ -18,6 +40,7 @@ export interface AuthResult {
   reason?: string;
   identity: string;
   sessionId?: string;
+  sessionRenewed?: boolean;
   viaBearer?: boolean;
   tailscaleUser?: string;
 }
@@ -29,14 +52,102 @@ export interface SessionRecord {
   tailscaleUser?: string;
 }
 
+interface PersistedSessionsFile {
+  version: 1;
+  tokenFingerprint: string;
+  sessions: SessionRecord[];
+}
+
 export class SessionStore {
   private sessions = new Map<string, SessionRecord>();
   private pairingCodes = new Map<string, number>(); // code -> expiresAt
   private loginFailures = new Map<string, { count: number; resetAt: number }>();
   private readonly onInvalidate?: (sessionId: string) => void;
+  private readonly statePath: string | null;
+  private readonly tokenFingerprint?: string;
+  private persistChain: Promise<void> = Promise.resolve();
 
-  constructor(options?: { onInvalidate?: (sessionId: string) => void }) {
+  constructor(options?: {
+    onInvalidate?: (sessionId: string) => void;
+    statePath?: string | null;
+    tokenFingerprint?: string;
+  }) {
     this.onInvalidate = options?.onInvalidate;
+    this.statePath = options?.statePath ?? null;
+    this.tokenFingerprint = options?.tokenFingerprint;
+    this.loadFromDiskSync();
+  }
+
+  private loadFromDiskSync(): void {
+    if (!this.statePath || !this.tokenFingerprint) return;
+    try {
+      const raw = fsSync.readFileSync(this.statePath, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<PersistedSessionsFile>;
+      if (
+        parsed?.version !== 1 ||
+        typeof parsed.tokenFingerprint !== 'string' ||
+        !safeTokenEquals(parsed.tokenFingerprint, this.tokenFingerprint) ||
+        !Array.isArray(parsed.sessions)
+      ) {
+        return;
+      }
+      const now = Date.now();
+      const valid: SessionRecord[] = [];
+      for (const item of parsed.sessions) {
+        if (
+          item &&
+          typeof item.id === 'string' &&
+          item.id.length >= 16 &&
+          typeof item.createdAt === 'number' &&
+          Number.isFinite(item.createdAt) &&
+          typeof item.expiresAt === 'number' &&
+          Number.isFinite(item.expiresAt) &&
+          now <= item.expiresAt
+        ) {
+          valid.push({
+            id: item.id,
+            createdAt: item.createdAt,
+            expiresAt: item.expiresAt,
+            ...(typeof item.tailscaleUser === 'string' && item.tailscaleUser
+              ? { tailscaleUser: item.tailscaleUser }
+              : {}),
+          });
+        }
+      }
+      for (const rec of valid.slice(-MAX_SESSIONS)) {
+        this.sessions.set(rec.id, rec);
+      }
+    } catch {
+      // Missing or unreadable session file — start cleanly with empty map
+    }
+  }
+
+  private persist(): void {
+    if (!this.statePath || !this.tokenFingerprint) return;
+    const targetPath = this.statePath;
+    const payload: PersistedSessionsFile = {
+      version: 1,
+      tokenFingerprint: this.tokenFingerprint,
+      sessions: Array.from(this.sessions.values()),
+    };
+    const snapshotJson = JSON.stringify(payload, null, 2);
+    this.persistChain = this.persistChain
+      .then(async () => {
+        const dir = path.dirname(targetPath);
+        await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+        const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${crypto
+          .randomBytes(4)
+          .toString('hex')}.tmp`;
+        await fs.writeFile(tmpPath, snapshotJson, { encoding: 'utf8', mode: 0o600 });
+        await fs.rename(tmpPath, targetPath);
+      })
+      .catch(() => {
+        // Non-fatal persistence failure; keep in-memory sessions working
+      });
+  }
+
+  flush(): Promise<void> {
+    return this.persistChain;
   }
 
   create(tailscaleUser?: string): SessionRecord {
@@ -57,40 +168,64 @@ export class SessionStore {
       tailscaleUser,
     };
     this.sessions.set(id, record);
+    this.persist();
     return record;
   }
 
   get(sessionId: string): SessionRecord | undefined {
+    return this.getWithRenewal(sessionId)?.record;
+  }
+
+  getWithRenewal(sessionId: string): { record: SessionRecord; renewed: boolean } | undefined {
     const rec = this.sessions.get(sessionId);
     if (!rec) return undefined;
-    if (Date.now() > rec.expiresAt) {
+    const now = Date.now();
+    if (now > rec.expiresAt) {
       this.sessions.delete(sessionId);
       this.onInvalidate?.(sessionId);
+      this.persist();
       return undefined;
     }
-    return rec;
+    let renewed = false;
+    if (rec.expiresAt - now < SESSION_RENEW_THRESHOLD_MS) {
+      rec.expiresAt = now + SESSION_TTL_MS;
+      renewed = true;
+      this.persist();
+    }
+    return { record: rec, renewed };
   }
 
   revoke(sessionId: string): boolean {
     const existed = this.sessions.delete(sessionId);
-    if (existed) this.onInvalidate?.(sessionId);
+    if (existed) {
+      this.onInvalidate?.(sessionId);
+      this.persist();
+    }
     return existed;
   }
 
-  clear(): void {
+  clear(options?: { persist?: boolean }): void {
     const ids = Array.from(this.sessions.keys());
     this.sessions.clear();
     this.pairingCodes.clear();
     for (const id of ids) this.onInvalidate?.(id);
+    if (options?.persist) {
+      this.persist();
+    }
   }
 
   prune(): void {
     const now = Date.now();
+    let removedAny = false;
     for (const [id, rec] of this.sessions) {
       if (now > rec.expiresAt) {
         this.sessions.delete(id);
         this.onInvalidate?.(id);
+        removedAny = true;
       }
+    }
+    if (removedAny) {
+      this.persist();
     }
     for (const [code, expiresAt] of this.pairingCodes) {
       if (now > expiresAt) {
@@ -298,8 +433,9 @@ export function checkAuth(
   const cookies = parseCookies(req.headers.cookie);
   const sessionId = cookies[AUTH_COOKIE_NAME];
   if (sessionId) {
-    const rec = sessions.get(sessionId);
-    if (rec) {
+    const hit = sessions.getWithRenewal(sessionId);
+    if (hit) {
+      const { record: rec, renewed } = hit;
       if (rec.tailscaleUser && tsCheck.tailscaleUser && rec.tailscaleUser !== tsCheck.tailscaleUser) {
         return {
           authorized: false,
@@ -314,6 +450,7 @@ export function checkAuth(
         authorized: true,
         identity,
         sessionId: rec.id,
+        sessionRenewed: renewed,
         tailscaleUser: tsCheck.tailscaleUser,
       };
     }

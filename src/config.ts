@@ -23,6 +23,7 @@ export interface AppConfig {
   mockMode: boolean;
   publicDir: string;
   pushStatePath?: string;
+  sessionStatePath?: string;
 }
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -87,6 +88,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     mockMode: parseBool(env.MOCK_MODE, false),
     publicDir: path.resolve(__dirname, '..', 'public'),
     pushStatePath: env.PUSH_STATE_PATH?.trim() || undefined,
+    sessionStatePath: env.SESSION_STATE_PATH?.trim() || undefined,
   };
 }
 

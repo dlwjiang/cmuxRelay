@@ -11,6 +11,8 @@ import {
   buildSessionCookie,
   checkAuth,
   checkTailscaleAllowlist,
+  computeTokenFingerprint,
+  defaultSessionStatePath,
   isDirectLocalManagementBearer,
   isDirectLocalRequest,
   isHostAllowed,
@@ -28,6 +30,7 @@ import { disposeGitProcesses, getGitDiff } from './git.ts';
 import { sharedProcessLimiter } from './limiter.ts';
 import { WebPushManager, type PushPayload } from './push.ts';
 import { computeScreenDelta } from './screen-delta.ts';
+import { BRIDGE_VERSION } from './version.ts';
 import {
   AmbiguousMutationError,
   type AgentActivityState,
@@ -73,6 +76,9 @@ const SURFACE_PROBE_FAILURE_BACKOFF_MS = 15_000;
 const SURFACE_PROBE_RATE_LIMIT_PAUSE_MS = 5000;
 const SURFACE_PROBE_SPACING_MS = 250;
 const SURFACE_RECENT_CHANGE_MS = 8000;
+const SURFACE_WORKING_STALE_MS = 25_000;
+const DEFAULT_WORKING_TO_IDLE_DWELL_MS = 4500;
+const DEFAULT_MIN_WORKING_FOR_DONE_MS = 3000;
 const MAX_PROBED_AGENT_SURFACES = 12;
 const SURFACE_PROBE_CONCURRENCY = 1;
 const SCREEN_RATE_LIMIT_RETRY_MS = 800;
@@ -501,6 +507,9 @@ export interface BridgeServerOptions {
   pushManager?: WebPushManager;
   pushBgPollMs?: number;
   pushCooldownMs?: number;
+  surfaceRecentChangeMs?: number;
+  workingToIdleDwellMs?: number;
+  minWorkingForDoneMs?: number;
 }
 
 export function createBridgeServer(
@@ -513,6 +522,11 @@ export function createBridgeServer(
   const burstDelaysTemplate = options.postWriteBurstDelaysMs ?? POST_WRITE_BURST_DELAYS_MS;
   const pushBgPollMs = options.pushBgPollMs ?? PUSH_BG_POLL_MS;
   const pushCooldownMs = options.pushCooldownMs ?? PUSH_WORKSPACE_COOLDOWN_MS;
+  const surfaceRecentChangeMs = options.surfaceRecentChangeMs ?? SURFACE_RECENT_CHANGE_MS;
+  const workingToIdleDwellMs =
+    options.workingToIdleDwellMs ?? (config.mockMode ? 0 : DEFAULT_WORKING_TO_IDLE_DWELL_MS);
+  const minWorkingForDoneMs =
+    options.minWorkingForDoneMs ?? (config.mockMode ? 0 : DEFAULT_MIN_WORKING_FOR_DONE_MS);
 
   const sseClients = new Map<number, SseClient>();
   const sseClientsByToken = new Map<string, SseClient>();
@@ -535,6 +549,8 @@ export function createBridgeServer(
   let lastBgPushPollAt = 0;
   let bgPushCheckRunning = false;
   const workspaceAllIdleSince = new Map<string, number>();
+  const workspaceWorkingSince = new Map<string, number>();
+  const workspaceIdlePendingSince = new Map<string, number>();
   const lastStaleClearAt = new Map<string, number>();
   const probeFailureBackoffUntil = new Map<string, number>();
   const briefCache = new Map<string, AgentBrief>();
@@ -668,7 +684,7 @@ export function createBridgeServer(
     if (prev && prev.lastTailHash !== tailHash) {
       lastChangedAt = now;
     }
-    const recentlyChanged = lastChangedAt > 0 && now - lastChangedAt <= SURFACE_RECENT_CHANGE_MS;
+    const recentlyChanged = lastChangedAt > 0 && now - lastChangedAt <= surfaceRecentChangeMs;
     const detected = detectTerminalActivity(text, { recentlyChanged });
     surfaceActivityMap.set(surfaceRef, {
       lastTailHash: tailHash,
@@ -710,11 +726,13 @@ export function createBridgeServer(
           activity = sidebarAgent.status;
         } else if (probed) {
           const stillRecentlyChanged =
-            probed.lastChangedAt > 0 && now - probed.lastChangedAt <= SURFACE_RECENT_CHANGE_MS;
+            probed.lastChangedAt > 0 && now - probed.lastChangedAt <= surfaceRecentChangeMs;
+          // Use a stale grace window well above SURFACE_PROBE_TTL_MS so a working surface
+          // never falsely decays to idle right at the 8s re-probe boundary before the probe runs.
           if (
             probed.detected === 'working' &&
             !stillRecentlyChanged &&
-            now - probed.probedAt > SURFACE_RECENT_CHANGE_MS
+            now - probed.probedAt > SURFACE_WORKING_STALE_MS
           ) {
             activity = 'idle';
           } else {
@@ -794,6 +812,16 @@ export function createBridgeServer(
         workspaceAllIdleSince.delete(wsRef);
       }
     }
+    for (const wsRef of Array.from(workspaceWorkingSince.keys())) {
+      if (!liveWorkspaceRefs.has(wsRef)) {
+        workspaceWorkingSince.delete(wsRef);
+      }
+    }
+    for (const wsRef of Array.from(workspaceIdlePendingSince.keys())) {
+      if (!liveWorkspaceRefs.has(wsRef)) {
+        workspaceIdlePendingSince.delete(wsRef);
+      }
+    }
     for (const clearKey of Array.from(lastStaleClearAt.keys())) {
       const wsRef = clearKey.slice(0, clearKey.lastIndexOf(':'));
       if (!liveWorkspaceRefs.has(wsRef)) {
@@ -805,6 +833,43 @@ export function createBridgeServer(
         justFinishedWorkspaces.delete(wsRef);
       }
     }
+
+    // Hysteresis on working -> idle prevents brief streaming/tool-call pauses and
+    // in-flight background probe snapshots from flapping Done · Needs Input cards on/off.
+    const confirmedIdleAt = new Map<string, number>();
+    if (rawSnap.health.cmuxReachable && pushSeeded) {
+      for (const ws of rawSnap.workspaces) {
+        const prev = prevWorkspacePushStatus.get(ws.ref);
+        if (enrichmentPending) {
+          if (prev?.status === 'working' && ws.status === 'idle') {
+            ws.status = 'working';
+          }
+          continue;
+        }
+        if (ws.status === 'working') {
+          workspaceIdlePendingSince.delete(ws.ref);
+          if (!workspaceWorkingSince.has(ws.ref)) {
+            workspaceWorkingSince.set(ws.ref, now);
+          }
+        } else if (ws.status === 'idle' && prev?.status === 'working') {
+          if (workingToIdleDwellMs > 0) {
+            const pendingSince = workspaceIdlePendingSince.get(ws.ref) ?? now;
+            if (!workspaceIdlePendingSince.has(ws.ref)) {
+              workspaceIdlePendingSince.set(ws.ref, pendingSince);
+            }
+            if (now - pendingSince < workingToIdleDwellMs) {
+              ws.status = 'working';
+            } else {
+              confirmedIdleAt.set(ws.ref, pendingSince);
+              workspaceIdlePendingSince.delete(ws.ref);
+            }
+          }
+        } else {
+          workspaceIdlePendingSince.delete(ws.ref);
+        }
+      }
+    }
+
     for (const ws of rawSnap.workspaces) {
       if (ws.status === 'working' || ws.status === 'needs_input') {
         justFinishedWorkspaces.delete(ws.ref);
@@ -816,15 +881,21 @@ export function createBridgeServer(
       if (!pushSeeded) {
         if (!enrichmentPending) {
           prevWorkspacePushStatus.clear();
+          workspaceWorkingSince.clear();
+          workspaceIdlePendingSince.clear();
           for (const ws of rawSnap.workspaces) {
             prevWorkspacePushStatus.set(ws.ref, {
               status: ws.status,
               unreadCount: ws.unreadCount,
             });
+            if (ws.status === 'working') {
+              // Workspaces already working at startup qualify immediately when they finish
+              workspaceWorkingSince.set(ws.ref, now - minWorkingForDoneMs);
+            }
           }
           pushSeeded = true;
         }
-      } else {
+      } else if (!enrichmentPending) {
         for (const wsRef of Array.from(prevWorkspacePushStatus.keys())) {
           if (!liveWorkspaceRefs.has(wsRef)) {
             prevWorkspacePushStatus.delete(wsRef);
@@ -844,7 +915,17 @@ export function createBridgeServer(
           const enteredNeedsInput =
             ws.status === 'needs_input' &&
             (prev ? prev.status !== 'needs_input' || ws.unreadCount > prev.unreadCount : true);
-          const finishedWorking = prev?.status === 'working' && ws.status === 'idle';
+          const workingSince = workspaceWorkingSince.get(ws.ref);
+          const workingEndAt = confirmedIdleAt.get(ws.ref) ?? now;
+          const workingDurationMs =
+            workingSince !== undefined ? Math.max(0, workingEndAt - workingSince) : Infinity;
+          const finishedWorking =
+            prev?.status === 'working' &&
+            ws.status === 'idle' &&
+            workingDurationMs >= minWorkingForDoneMs;
+          if (ws.status !== 'working') {
+            workspaceWorkingSince.delete(ws.ref);
+          }
 
           if (enteredNeedsInput) {
             pendingAlerts.push({
@@ -887,9 +968,10 @@ export function createBridgeServer(
     }
 
     const caffState = caffeinate.getState();
-    const healthWithEpoch = { ...rawSnap.health, bridgeEpoch };
+    const healthWithEpoch = { ...rawSnap.health, bridgeEpoch, bridgeVersion: BRIDGE_VERSION };
     return {
       ...rawSnap,
+      bridgeVersion: BRIDGE_VERSION,
       bridgeEpoch,
       enrichmentPending,
       health: healthWithEpoch,
@@ -1054,6 +1136,8 @@ export function createBridgeServer(
   }
 
   const sessions = new SessionStore({
+    statePath: config.sessionStatePath ?? (config.mockMode ? null : defaultSessionStatePath()),
+    tokenFingerprint: config.bridgeToken ? computeTokenFingerprint(config.bridgeToken) : undefined,
     onInvalidate(sessionId) {
       for (const sub of Array.from(sseClients.values())) {
         if (sub.sessionId === sessionId) {
@@ -2034,18 +2118,28 @@ export function createBridgeServer(
           force: forceHealth,
           cached: !forceHealth,
         });
-        health = { ...rawHealth, bridgeEpoch };
+        health = { ...rawHealth, bridgeEpoch, bridgeVersion: BRIDGE_VERSION };
       }
-      sendJson(res, 200, {
-        ok: true,
-        bridgeEpoch,
-        authRequired: Boolean(config.bridgeToken) || config.allowedTailscaleUsers.length > 0,
-        authenticated: auth.authorized,
-        authCode: auth.code,
-        tailscaleUser: auth.tailscaleUser,
-        caffeinate: auth.authorized ? caffeinate.getState() : undefined,
-        health,
-      });
+      const extraHeaders =
+        auth.authorized && auth.sessionId && auth.sessionRenewed
+          ? { 'Set-Cookie': buildSessionCookie(auth.sessionId, req, config) }
+          : undefined;
+      sendJson(
+        res,
+        200,
+        {
+          ok: true,
+          bridgeVersion: BRIDGE_VERSION,
+          bridgeEpoch,
+          authRequired: Boolean(config.bridgeToken) || config.allowedTailscaleUsers.length > 0,
+          authenticated: auth.authorized,
+          authCode: auth.code,
+          tailscaleUser: auth.tailscaleUser,
+          caffeinate: auth.authorized ? caffeinate.getState() : undefined,
+          health,
+        },
+        extraHeaders
+      );
       return;
     }
 
@@ -2225,6 +2319,7 @@ export function createBridgeServer(
           sub,
           formatSseFrame('ready', {
             clientId,
+            bridgeVersion: BRIDGE_VERSION,
             bridgeEpoch,
             authRequired: Boolean(config.bridgeToken) || config.allowedTailscaleUsers.length > 0,
             caffeinate: caffeinate.getState(),
@@ -2808,6 +2903,7 @@ export function createBridgeServer(
         }
         sseClients.clear();
         sseClientsByToken.clear();
+        await sessions.flush();
         sessions.clear();
 
         sharedProcessLimiter.cancelPending('Bridge shutting down');

@@ -35,13 +35,24 @@
           <div class="modal-header">
             <div>
               <h2>Unlock Relay</h2>
-              <p class="muted">Enter your bridge token to connect to your local agent team.</p>
+              <p class="muted">Sign in once — your session stays active across bridge restarts.</p>
             </div>
           </div>
+          <input
+            type="text"
+            name="username"
+            autocomplete="username"
+            value="relay-bridge"
+            class="sr-only"
+            tabindex="-1"
+            aria-hidden="true"
+            readonly
+          />
           <label class="field">
             <span>Bridge Token</span>
             <input
               id="auth-token-input"
+              name="password"
               type="password"
               autocomplete="current-password"
               placeholder="Paste BRIDGE_TOKEN"
@@ -52,6 +63,10 @@
           <div class="modal-actions">
             <button type="submit" id="auth-submit-btn" class="btn btn-primary full-width">Sign in</button>
           </div>
+          <p class="auth-hint">
+            Tip: Scan <strong>Pair iPhone (QR Code)</strong> from the Relay menu bar on your Mac to skip pasting.
+          </p>
+          <p id="auth-version" class="auth-version mono">Relay v28</p>
         </form>
       </div>
 
@@ -106,12 +121,12 @@
       </div>
 
       <!-- Team Roster (Home View) -->
-      <section id="deck-view" class="view deck-offline">
+      <section id="deck-view" class="view deck-offline deck-connecting">
         <header class="topbar">
           <div class="brand">
             <img class="brand-icon" src="/apple-touch-icon.png" alt="" width="22" height="22" />
             <span class="brand-mark">Relay</span>
-            <span id="conn-pill" class="conn-pill">
+            <span id="conn-pill" class="conn-pill is-connecting">
               <span class="dot dot-idle"></span>
               <span id="conn-text">Connecting</span>
             </span>
@@ -212,6 +227,17 @@
               <p class="empty-title">No active sessions</p>
               <p class="muted">Tap <strong>+ New</strong> to start an agent session in cmux.</p>
             </div>
+
+            <footer class="deck-footer">
+              <button
+                id="deck-version"
+                class="deck-version mono"
+                type="button"
+                aria-live="polite"
+              >
+                Relay v28
+              </button>
+            </footer>
           </main>
         </div>
       </section>

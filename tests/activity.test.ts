@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { classifySurfaceRole, detectTerminalActivity } from '../src/activity.ts';
+import {
+  classifySurfaceRole,
+  detectTerminalActivity,
+  hashActivityTail,
+} from '../src/activity.ts';
 
 test('classifySurfaceRole distinguishes coding agents from dev servers and directory shells', () => {
   assert.equal(classifySurfaceRole({ ref: 's:1', title: 'agy -c', type: 'terminal' }), 'agent');
@@ -69,4 +73,73 @@ test('detectTerminalActivity accurately detects working, needs_input, and idle s
     ),
     'idle'
   );
+
+  // Wrapped thinking line with braille spinner above a 5-line agy footer must still detect working
+  assert.equal(
+    detectTerminalActivity(
+      [
+        '● Explored 8 files (server.ts, app.js, types.ts, +5)',
+        '⠇ Initial state mapping conflated standard idle conditions with attention-',
+        'demanding notifications. Re-evaluating workspace segmentati... 5s',
+        '────────────────────────────────────────────',
+        '>',
+        '────────────────────────────────────────────',
+        ' ◆ Neon  ▪▪▪▪▫   auto  /model',
+        'main · ━─────── 8% · ◑ 26%·3d4h',
+      ].join('\n')
+    ),
+    'working'
+  );
+
+  // Previously answered approval prompt scrolled several lines above an empty idle prompt must stay idle
+  assert.equal(
+    detectTerminalActivity(
+      [
+        'Do you want to proceed? Allow once / Allow for this session',
+        'Allowed.',
+        'Applied patch to src/server.ts.',
+        'All 38 tests passed.',
+        '────────────────────────────────────────────',
+        '>',
+        '────────────────────────────────────────────',
+        ' ◆ Neon  ▪▪▪▪▫   auto  /model',
+        'main · ━─────── 12% · ◑ 26%·3d4h',
+      ].join('\n')
+    ),
+    'idle'
+  );
+});
+
+test('hashActivityTail ignores volatile agent footer redraws (quota ticks, dividers, shortcut hints)', () => {
+  const frameA = [
+    'All checks passed.',
+    '────────────────────────────────────────────',
+    '>',
+    '────────────────────────────────────────────',
+    ' ◆ Neon  ▪▪▪▪▫   auto  /model',
+    'main · ━─────── 8% · ◑ 26%·3d4h',
+    '? for shortcuts',
+  ].join('\n');
+
+  const frameB = [
+    'All checks passed.',
+    '──────────────────────────────',
+    '>',
+    '──────────────────────────────',
+    ' ◆ Neon  ▪▪▪▪▫   auto  /model',
+    'main · ━─────── 9% · ◑ 25%·3d3h',
+  ].join('\n');
+
+  const frameC = [
+    'All checks passed.',
+    'Starting next edit...',
+    '────────────────────────────────────────────',
+    '>',
+    '────────────────────────────────────────────',
+    ' ◆ Neon  ▪▪▪▪▫   auto  /model',
+    'main · ━─────── 9% · ◑ 25%·3d3h',
+  ].join('\n');
+
+  assert.equal(hashActivityTail(frameA), hashActivityTail(frameB));
+  assert.notEqual(hashActivityTail(frameA), hashActivityTail(frameC));
 });

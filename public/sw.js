@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'cmux-remote-';
-const CACHE_NAME = 'cmux-remote-v25';
+const CACHE_NAME = 'cmux-remote-v28';
 const PRECACHE_ASSETS = [
   '/',
   '/index.html',
