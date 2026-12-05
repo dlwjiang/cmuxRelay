@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
 import type http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { loadConfig, validateStartupConfig } from '../src/config.ts';
@@ -652,4 +655,78 @@ test('bridge auto-clears stale cmux Running status pills once all agent surfaces
   // Allow microtask for fire-and-forget clearStatus to flush
   await new Promise((r) => setTimeout(r, 10));
   assert.deepEqual(cleared, [{ workspace: 'workspace:stock', key: 'antigravity' }]);
+});
+
+test('GET /api/fs/dirs lists and filters subdirectories safely with auth enforcement', async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'relay-fs-dirs-'));
+  try {
+    await fs.mkdir(path.join(tmpRoot, 'alpha-repo'));
+    await fs.mkdir(path.join(tmpRoot, 'beta-service'));
+    await fs.mkdir(path.join(tmpRoot, 'my-alpha-lib'));
+    await fs.mkdir(path.join(tmpRoot, '.hidden-dir'));
+    await fs.writeFile(path.join(tmpRoot, 'README.md'), 'not a dir');
+
+    const config = loadConfig({
+      HOST: '127.0.0.1',
+      PORT: '0',
+      BRIDGE_TOKEN: 'fs-dirs-tok',
+      MOCK_MODE: '0',
+    });
+    const bridge = createBridgeServer(config, new MockCmuxClient());
+    const authHeader = { Authorization: 'Bearer fs-dirs-tok' };
+
+    // Unauthenticated request is rejected
+    const unauth = await dispatch(bridge, `/api/fs/dirs?q=${encodeURIComponent(`${tmpRoot}/`)}`);
+    assert.equal(unauth.status, 401);
+
+    // Trailing slash lists non-hidden subdirectories only (excludes files & dotfiles)
+    const browse = await dispatch(bridge, `/api/fs/dirs?q=${encodeURIComponent(`${tmpRoot}/`)}`, {
+      headers: authHeader,
+    });
+    assert.equal(browse.status, 200);
+    const browseData = JSON.parse(browse.body);
+    assert.equal(browseData.ok, true);
+    assert.equal(browseData.exists, true);
+    const browseNames = browseData.entries.map((e: { name: string }) => e.name).sort();
+    assert.deepEqual(browseNames, ['alpha-repo', 'beta-service', 'my-alpha-lib']);
+
+    // Partial basename filters sibling folders (prefix match ranked ahead of substring match)
+    const filtered = await dispatch(
+      bridge,
+      `/api/fs/dirs?q=${encodeURIComponent(path.join(tmpRoot, 'alpha'))}`,
+      { headers: authHeader }
+    );
+    assert.equal(filtered.status, 200);
+    const filteredData = JSON.parse(filtered.body);
+    assert.equal(filteredData.exists, false);
+    assert.deepEqual(
+      filteredData.entries.map((e: { name: string }) => e.name),
+      ['alpha-repo', 'my-alpha-lib']
+    );
+
+    // Explicit dot prefix reveals dotfiles
+    const dotted = await dispatch(
+      bridge,
+      `/api/fs/dirs?q=${encodeURIComponent(path.join(tmpRoot, '.hid'))}`,
+      { headers: authHeader }
+    );
+    assert.equal(dotted.status, 200);
+    assert.deepEqual(
+      JSON.parse(dotted.body).entries.map((e: { name: string }) => e.name),
+      ['.hidden-dir']
+    );
+
+    // Non-existent parent directory returns empty entries cleanly without 500
+    const missing = await dispatch(
+      bridge,
+      `/api/fs/dirs?q=${encodeURIComponent(path.join(tmpRoot, 'nope', 'sub'))}`,
+      { headers: authHeader }
+    );
+    assert.equal(missing.status, 200);
+    const missingData = JSON.parse(missing.body);
+    assert.equal(missingData.exists, false);
+    assert.deepEqual(missingData.entries, []);
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
 });

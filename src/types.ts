@@ -61,6 +61,7 @@ export interface WorkspaceSummary {
   active: boolean;
   unreadCount: number;
   status: AgentActivityState;
+  justFinished?: boolean;
   sidebar: SidebarMetadata;
   surfaces: SurfaceSummary[];
 }
@@ -111,6 +112,7 @@ export interface StateSnapshot {
     supported: boolean;
     active: boolean;
   };
+  badgeCount?: number;
   workspaces: WorkspaceSummary[];
   notifications: NotificationItem[];
 }
@@ -252,7 +254,11 @@ export interface ReadScreenOptions {
 
 export interface CmuxClient {
   getHealth(options?: { force?: boolean; cached?: boolean }): Promise<HealthStatus>;
-  getState(options?: { force?: boolean }): Promise<StateSnapshot>;
+  getState(options?: {
+    force?: boolean;
+    awaitSidebars?: boolean;
+    onSidebarsHydrated?: () => void;
+  }): Promise<StateSnapshot>;
   readScreen(params: ReadScreenOptions): Promise<ScreenSnapshot>;
   sendText(options: SendTextOptions): Promise<void>;
   sendKey(options: SendKeyOptions): Promise<void>;

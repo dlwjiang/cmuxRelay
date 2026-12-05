@@ -50,7 +50,7 @@
           </label>
           <p id="auth-error" class="error-text hidden"></p>
           <div class="modal-actions">
-            <button type="submit" class="btn btn-primary full-width">Sign in</button>
+            <button type="submit" id="auth-submit-btn" class="btn btn-primary full-width">Sign in</button>
           </div>
         </form>
       </div>
@@ -66,10 +66,33 @@
             <span>Session Name</span>
             <input id="ws-name-input" type="text" placeholder="e.g. auth-refactor" />
           </label>
-          <label class="field">
-            <span>Working Directory</span>
-            <input id="ws-cwd-input" type="text" placeholder="~/Documents/GitHub/project" />
-          </label>
+          <div class="field">
+            <label for="ws-cwd-input">Working Directory</label>
+            <div class="cwd-input-row">
+              <input
+                id="ws-cwd-input"
+                type="text"
+                placeholder="~/project"
+                autocomplete="off"
+                autocorrect="off"
+                autocapitalize="off"
+                spellcheck="false"
+              />
+              <button
+                type="button"
+                id="ws-cwd-up-btn"
+                class="cwd-up-btn"
+                title="Go up one folder"
+                aria-label="Go up one folder"
+              >
+                ↑ ..
+              </button>
+            </div>
+            <div id="ws-cwd-helper" class="cwd-helper hidden">
+              <div id="ws-cwd-bases" class="cwd-chip-row hidden" aria-label="Workspace base folders"></div>
+              <div id="ws-cwd-suggestions" class="cwd-chip-row hidden" aria-label="Folder suggestions"></div>
+            </div>
+          </div>
           <label class="field">
             <span>Launch Command</span>
             <input id="ws-cmd-input" type="text" placeholder="claude or codex" />
@@ -77,13 +100,13 @@
           <p id="new-ws-error" class="error-text hidden"></p>
           <div class="modal-actions">
             <button type="button" id="cancel-new-ws" class="btn btn-secondary">Cancel</button>
-            <button type="submit" class="btn btn-primary">Launch</button>
+            <button type="submit" id="new-ws-submit-btn" class="btn btn-primary">Launch</button>
           </div>
         </form>
       </div>
 
       <!-- Team Roster (Home View) -->
-      <section id="deck-view" class="view">
+      <section id="deck-view" class="view deck-offline">
         <header class="topbar">
           <div class="brand">
             <img class="brand-icon" src="/apple-touch-icon.png" alt="" width="22" height="22" />
@@ -94,14 +117,29 @@
             </span>
           </div>
           <div class="topbar-actions">
+            <button id="push-toggle-btn" class="push-btn hidden" type="button" aria-label="Agent alerts and badges" title="Enable agent alerts & Home Screen badges">
+              <svg class="push-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
+                <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+              </svg>
+              <span class="btn-spinner" aria-hidden="true"></span>
+            </button>
             <button id="awake-toggle-btn" class="awake-btn hidden" type="button" aria-label="Keep Mac awake" title="Keep Mac awake (caffeinate)">
-              <span aria-hidden="true">☕</span>
-              <span id="awake-label" class="awake-label">Awake</span>
+              <svg class="awake-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M17 8h1a4 4 0 1 1 0 8h-1" />
+                <path d="M3 8h14v7a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4Z" />
+                <line x1="6" y1="2" x2="6" y2="4" />
+                <line x1="10" y1="2" x2="10" y2="4" />
+                <line x1="14" y1="2" x2="14" y2="4" />
+              </svg>
+              <span class="awake-spinner" aria-hidden="true"></span>
             </button>
             <button id="theme-toggle-btn" class="icon-btn" type="button" aria-label="Toggle theme" title="Toggle light/dark">
               <span id="theme-icon" aria-hidden="true">☾</span>
             </button>
-            <button id="refresh-btn" class="icon-btn" type="button" aria-label="Refresh" title="Sync now">↻</button>
+            <button id="refresh-btn" class="icon-btn" type="button" aria-label="Refresh" title="Sync now">
+              <span class="refresh-glyph" aria-hidden="true">↻</span>
+            </button>
             <button id="new-ws-btn" class="btn btn-primary btn-sm" type="button">+ New</button>
             <button id="logout-btn" class="icon-btn hidden" type="button" aria-label="Lock" title="Sign out">⎋</button>
           </div>
@@ -139,8 +177,8 @@
 
             <section id="attention-section" class="section hidden">
               <div class="section-head">
-                <h3>Needs You <span id="attention-count" class="count-tag">0</span></h3>
-                <button id="mark-all-read-btn" class="link-btn hidden" type="button">Mark all read</button>
+                <h3>Done · Needs Input <span id="attention-count" class="count-tag">0</span></h3>
+                <button id="mark-all-read-btn" class="link-btn hidden" type="button">Mark all seen</button>
               </div>
               <div id="attention-list" class="card-stack"></div>
             </section>
@@ -154,10 +192,21 @@
 
             <section id="ready-section" class="section hidden">
               <div class="section-head">
-                <h3>Ready &amp; Standby <span id="ready-count" class="count-tag">0</span></h3>
+                <h3>Standby <span id="ready-count" class="count-tag">0</span></h3>
               </div>
               <div id="ready-list" class="grouped-card"></div>
             </section>
+
+            <div id="deck-loading" class="deck-loading-card" role="status" aria-live="polite">
+              <div class="deck-loading-head">
+                <span class="inline-spinner" aria-hidden="true"></span>
+                <span id="deck-loading-text">Connecting to your Mac…</span>
+              </div>
+              <div class="deck-loading-bars" aria-hidden="true">
+                <span class="term-loading-bar" style="width: 72%"></span>
+                <span class="term-loading-bar" style="width: 54%"></span>
+              </div>
+            </div>
 
             <div id="empty-team" class="empty-card hidden">
               <p class="empty-title">No active sessions</p>
@@ -194,7 +243,12 @@
             </div>
             <div id="detail-subtitle" class="detail-subtitle mono">surface</div>
           </div>
-          <div class="detail-spacer" aria-hidden="true"></div>
+          <div class="detail-right">
+            <span id="detail-conn-pill" class="detail-conn-pill hidden" role="status" aria-live="polite">
+              <span class="dot dot-idle"></span>
+              <span id="detail-conn-text">Syncing</span>
+            </span>
+          </div>
         </header>
 
         <!-- Multi-surface switcher (hidden automatically when workspace has 1 surface) -->
@@ -241,9 +295,14 @@
           </div>
         </div>
 
-        <!-- Message Composer Dock -->
+        <!-- Terminal-Matched Composer Dock -->
         <footer class="control-dock">
-          <form id="composer-form" class="composer">
+          <div id="composer-status" class="composer-status hidden" role="status" aria-live="polite">
+            <span class="composer-status-indicator" aria-hidden="true"></span>
+            <span id="composer-status-text">Syncing live terminal…</span>
+          </div>
+          <form id="composer-form" class="composer is-locked">
+            <span class="composer-caret" aria-hidden="true">&gt;</span>
             <textarea
               id="prompt-input"
               rows="1"
@@ -255,8 +314,8 @@
               <svg
                 class="send-icon"
                 viewBox="0 0 16 16"
-                width="15"
-                height="15"
+                width="14"
+                height="14"
                 fill="none"
                 stroke="currentColor"
                 stroke-width="2.2"
@@ -267,8 +326,10 @@
                 <path d="M8 13V3" />
                 <path d="M3.5 7.5L8 3l4.5 4.5" />
               </svg>
+              <span class="btn-spinner" aria-hidden="true"></span>
             </button>
           </form>
+          <div id="terminal-statusbar-dock" class="terminal-statusbar-dock hidden" aria-label="Agent status"></div>
         </footer>
       </section>
 

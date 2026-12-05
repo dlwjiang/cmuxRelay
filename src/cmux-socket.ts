@@ -33,6 +33,13 @@ export class CmuxSocketTransportError extends Error {
   }
 }
 
+export class CmuxSocketRateLimitError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CmuxSocketRateLimitError';
+  }
+}
+
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -619,6 +626,13 @@ export class CmuxSocketClient {
       lowerMsg.includes('not supported')
     ) {
       throw new CmuxSocketUnsupportedError(this.sanitize(errMsg));
+    }
+    if (
+      lowerCode.includes('rate_limit') ||
+      lowerCode.includes('too_many') ||
+      lowerMsg.includes('rate limit')
+    ) {
+      throw new CmuxSocketRateLimitError(this.sanitize(errMsg));
     }
     throw new Error(this.sanitize(errMsg));
   }

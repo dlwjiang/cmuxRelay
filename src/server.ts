@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import {
@@ -21,9 +22,11 @@ import { classifySurfaceRole, detectTerminalActivity, hashActivityTail } from '.
 import { extractAgentBrief } from './brief.ts';
 import { CaffeinateController } from './caffeinate.ts';
 import { computeStateRevision, normalizeAgentState } from './cmux.ts';
+import { CmuxSocketRateLimitError } from './cmux-socket.ts';
 import type { AppConfig } from './config.ts';
 import { disposeGitProcesses, getGitDiff } from './git.ts';
 import { sharedProcessLimiter } from './limiter.ts';
+import { WebPushManager, type PushPayload } from './push.ts';
 import { computeScreenDelta } from './screen-delta.ts';
 import {
   AmbiguousMutationError,
@@ -32,6 +35,7 @@ import {
   type CmuxClient,
   type ScreenSnapshot,
   type StateSnapshot,
+  type WorkspaceSummary,
 } from './types.ts';
 
 const MIME_TYPES: Record<string, string> = {
@@ -64,15 +68,29 @@ const MAX_SSE_BUFFER_BYTES = 1024 * 1024;
 const MAX_SSE_STALL_MS = 10_000;
 const IDLE_POLLS_BEFORE_BACKOFF = 5;
 const SHUTDOWN_DEADLINE_MS = 2000;
-const SURFACE_PROBE_TTL_MS = 3000;
+const SURFACE_PROBE_TTL_MS = 8000;
 const SURFACE_PROBE_FAILURE_BACKOFF_MS = 15_000;
+const SURFACE_PROBE_RATE_LIMIT_PAUSE_MS = 5000;
+const SURFACE_PROBE_SPACING_MS = 250;
 const SURFACE_RECENT_CHANGE_MS = 8000;
 const MAX_PROBED_AGENT_SURFACES = 12;
-const SURFACE_PROBE_CONCURRENCY = 4;
+const SURFACE_PROBE_CONCURRENCY = 1;
+const SCREEN_RATE_LIMIT_RETRY_MS = 800;
 const DEFAULT_STALE_STATUS_CLEAR_MS = 30_000;
 const STALE_STATUS_CLEAR_COOLDOWN_MS = 60_000;
-const POST_WRITE_BURST_DELAYS_MS = [40, 110, 260];
+const POST_WRITE_BURST_DELAYS_MS = [90, 220, 420];
 const MAX_BRIEF_CACHE_ENTRIES = 64;
+const PUSH_BG_POLL_MS = 10_000;
+const PUSH_WORKSPACE_COOLDOWN_MS = 15_000;
+
+interface PendingPushAlert {
+  workspaceRef: string;
+  title: string;
+  body: string;
+  tag: string;
+  surface?: string;
+  urgency: 'normal' | 'high';
+}
 
 interface SseClient {
   id: number;
@@ -213,6 +231,201 @@ function asNonEmptyString(val: unknown): string | undefined {
   return typeof val === 'string' && val.trim().length > 0 ? val.trim() : undefined;
 }
 
+const MAX_DIR_SUGGESTIONS = 24;
+const MAX_DIR_STAT_CANDIDATES = 80;
+
+function expandTildePath(raw: string, homeDir: string): string {
+  if (raw === '~') return homeDir;
+  if (raw.startsWith('~/')) return path.resolve(homeDir, raw.slice(2));
+  if (raw.startsWith('/')) return path.resolve(raw);
+  return path.resolve(homeDir, raw);
+}
+
+function collapseHomePath(absPath: string, homeDir: string): string {
+  if (absPath === homeDir) return '~';
+  const homePrefix = homeDir.endsWith(path.sep) ? homeDir : `${homeDir}${path.sep}`;
+  if (absPath.startsWith(homePrefix)) {
+    return `~/${absPath.slice(homePrefix.length)}`;
+  }
+  return absPath;
+}
+
+interface DirSuggestionsResult {
+  ok: true;
+  parent: string;
+  prefix: string;
+  exists: boolean;
+  entries: Array<{ name: string; path: string }>;
+}
+
+async function listDirectorySuggestions(
+  rawQuery: string | null,
+  options: { mockMode: boolean; workspaces: WorkspaceSummary[] }
+): Promise<DirSuggestionsResult> {
+  const homeDir = os.homedir();
+  const trimmed = (rawQuery ?? '').trim();
+
+  if (options.mockMode) {
+    const mockDirs = new Set<string>([
+      '~/Documents/GitHub/api-refactor',
+      '~/Documents/GitHub/cmux',
+      '~/Documents/GitHub/docs-site',
+      '~/Documents/GitHub/relay-pwa',
+      '~/Documents/GitHub/stock-analyzer',
+      '~/Projects/sandbox',
+    ]);
+    for (const ws of options.workspaces) {
+      if (ws.sidebar?.cwd) {
+        mockDirs.add(collapseHomePath(expandTildePath(ws.sidebar.cwd, homeDir), homeDir));
+      }
+    }
+    const query = trimmed || '~/Documents/GitHub/';
+    const normalizedQuery = query === '~' ? '~/' : query;
+    const isBrowseInside = normalizedQuery.endsWith('/');
+    const parent = isBrowseInside
+      ? normalizedQuery.replace(/\/+$/, '') || '~'
+      : normalizedQuery.includes('/')
+        ? normalizedQuery.slice(0, normalizedQuery.lastIndexOf('/')) || '~'
+        : '~';
+    const prefix = isBrowseInside
+      ? ''
+      : normalizedQuery.includes('/')
+        ? normalizedQuery.slice(normalizedQuery.lastIndexOf('/') + 1)
+        : normalizedQuery;
+    const prefixLower = prefix.toLowerCase();
+    const childNames = new Map<string, string>();
+    const parentPrefix = parent === '/' ? '/' : `${parent}/`;
+    for (const dir of mockDirs) {
+      if (!dir.startsWith(parentPrefix)) continue;
+      const rest = dir.slice(parentPrefix.length);
+      const firstSeg = rest.split('/')[0];
+      if (!firstSeg) continue;
+      if (prefixLower && !firstSeg.toLowerCase().includes(prefixLower)) continue;
+      const childPath = parent === '/' ? `/${firstSeg}` : `${parent}/${firstSeg}`;
+      childNames.set(firstSeg, childPath);
+    }
+    const entries = [...childNames.entries()]
+      .sort(([a], [b]) => {
+        if (prefixLower) {
+          const aStarts = a.toLowerCase().startsWith(prefixLower) ? 0 : 1;
+          const bStarts = b.toLowerCase().startsWith(prefixLower) ? 0 : 1;
+          if (aStarts !== bStarts) return aStarts - bStarts;
+        }
+        return a.localeCompare(b);
+      })
+      .slice(0, MAX_DIR_SUGGESTIONS)
+      .map(([name, dirPath]) => ({ name, path: dirPath }));
+    const cleanedTarget = query.replace(/\/+$/, '') || '~';
+    const exists =
+      cleanedTarget === '~' ||
+      cleanedTarget === '~/Documents/GitHub' ||
+      cleanedTarget === '~/Projects' ||
+      mockDirs.has(cleanedTarget);
+    return { ok: true, parent, prefix, exists, entries };
+  }
+
+  let browseDir: string;
+  let prefix = '';
+  let targetAbs: string;
+
+  if (!trimmed || trimmed === '~' || trimmed === '~/') {
+    browseDir = homeDir;
+    targetAbs = homeDir;
+  } else if (trimmed.endsWith('/')) {
+    browseDir = expandTildePath(trimmed, homeDir);
+    targetAbs = browseDir;
+  } else {
+    targetAbs = expandTildePath(trimmed, homeDir);
+    browseDir = path.dirname(targetAbs);
+    prefix = path.basename(targetAbs);
+  }
+
+  let exists = false;
+  try {
+    const targetStat = await fs.stat(targetAbs);
+    exists = targetStat.isDirectory();
+  } catch {
+    exists = false;
+  }
+
+  let dirents: Array<{ name: string; isDirectory(): boolean; isSymbolicLink(): boolean }> = [];
+  try {
+    dirents = await fs.readdir(browseDir, { withFileTypes: true });
+  } catch {
+    return {
+      ok: true,
+      parent: collapseHomePath(browseDir, homeDir),
+      prefix,
+      exists,
+      entries: [],
+    };
+  }
+
+  const showDotfiles = prefix.startsWith('.');
+  const prefixLower = prefix.toLowerCase();
+  const candidates: Array<{ name: string; fullPath: string; isSymlink: boolean }> = [];
+
+  for (const d of dirents) {
+    if (!showDotfiles && d.name.startsWith('.')) continue;
+    if (prefixLower && !d.name.toLowerCase().includes(prefixLower)) continue;
+    if (d.isDirectory() || d.isSymbolicLink()) {
+      candidates.push({
+        name: d.name,
+        fullPath: path.join(browseDir, d.name),
+        isSymlink: d.isSymbolicLink() && !d.isDirectory(),
+      });
+    }
+  }
+
+  // Sort prefix matches ahead of substring matches before stat-capping.
+  candidates.sort((a, b) => {
+    if (prefixLower) {
+      const aStarts = a.name.toLowerCase().startsWith(prefixLower) ? 0 : 1;
+      const bStarts = b.name.toLowerCase().startsWith(prefixLower) ? 0 : 1;
+      if (aStarts !== bStarts) return aStarts - bStarts;
+    }
+    return a.name.localeCompare(b.name);
+  });
+
+  const statSlice = candidates.slice(0, MAX_DIR_STAT_CANDIDATES);
+  const verified: Array<{ name: string; fullPath: string; mtimeMs: number }> = [];
+
+  await Promise.all(
+    statSlice.map(async (item) => {
+      try {
+        const st = await fs.stat(item.fullPath);
+        if (!st.isDirectory()) return;
+        verified.push({ name: item.name, fullPath: item.fullPath, mtimeMs: st.mtimeMs });
+      } catch {
+        // Skip broken symlinks or unreadable directories
+      }
+    })
+  );
+
+  verified.sort((a, b) => {
+    if (prefixLower) {
+      const aStarts = a.name.toLowerCase().startsWith(prefixLower) ? 0 : 1;
+      const bStarts = b.name.toLowerCase().startsWith(prefixLower) ? 0 : 1;
+      if (aStarts !== bStarts) return aStarts - bStarts;
+      return a.name.localeCompare(b.name);
+    }
+    // Unfiltered: surface most recently active folders first
+    if (b.mtimeMs !== a.mtimeMs) return b.mtimeMs - a.mtimeMs;
+    return a.name.localeCompare(b.name);
+  });
+
+  return {
+    ok: true,
+    parent: collapseHomePath(browseDir, homeDir),
+    prefix,
+    exists,
+    entries: verified.slice(0, MAX_DIR_SUGGESTIONS).map((item) => ({
+      name: item.name,
+      path: collapseHomePath(item.fullPath, homeDir),
+    })),
+  };
+}
+
 function negotiateEncoding(
   acceptEncodingHeader: string | string[] | undefined,
   asset: CachedStaticAsset
@@ -285,6 +498,9 @@ export interface BridgeServer {
 export interface BridgeServerOptions {
   staleStatusClearMs?: number;
   postWriteBurstDelaysMs?: number[];
+  pushManager?: WebPushManager;
+  pushBgPollMs?: number;
+  pushCooldownMs?: number;
 }
 
 export function createBridgeServer(
@@ -295,6 +511,8 @@ export function createBridgeServer(
   const bridgeEpoch = crypto.randomBytes(8).toString('hex');
   const staleStatusClearMs = options.staleStatusClearMs ?? DEFAULT_STALE_STATUS_CLEAR_MS;
   const burstDelaysTemplate = options.postWriteBurstDelaysMs ?? POST_WRITE_BURST_DELAYS_MS;
+  const pushBgPollMs = options.pushBgPollMs ?? PUSH_BG_POLL_MS;
+  const pushCooldownMs = options.pushCooldownMs ?? PUSH_WORKSPACE_COOLDOWN_MS;
 
   const sseClients = new Map<number, SseClient>();
   const sseClientsByToken = new Map<string, SseClient>();
@@ -302,6 +520,20 @@ export function createBridgeServer(
   let pendingSseTotal = 0;
   const screenStates = new Map<string, ScreenKeyState>();
   const caffeinate = new CaffeinateController({ mockMode: config.mockMode });
+  const pushManager =
+    options.pushManager ??
+    new WebPushManager({
+      statePath: config.pushStatePath ?? (config.mockMode ? null : undefined),
+    });
+  const justFinishedWorkspaces = new Set<string>();
+  const prevWorkspacePushStatus = new Map<
+    string,
+    { status: AgentActivityState; unreadCount: number }
+  >();
+  const lastPushSentByWorkspace = new Map<string, number>();
+  let pushSeeded = false;
+  let lastBgPushPollAt = 0;
+  let bgPushCheckRunning = false;
   const workspaceAllIdleSince = new Map<string, number>();
   const lastStaleClearAt = new Map<string, number>();
   const probeFailureBackoffUntil = new Map<string, number>();
@@ -331,6 +563,100 @@ export function createBridgeServer(
     staticCacheHits: 0,
     selectSwitches: 0,
   };
+
+  function isWorkspaceActivelyViewed(wsRef: string): boolean {
+    for (const sub of sseClients.values()) {
+      if (sub.workspace === wsRef) return true;
+    }
+    return false;
+  }
+
+  function resolveCanonicalWorkspaceRef(workspaceRef: string): string {
+    const match = cachedState?.workspaces.find(
+      (w) => w.ref === workspaceRef || w.uuid === workspaceRef
+    );
+    return match?.ref ?? workspaceRef;
+  }
+
+  function syncCachedStateAfterSeenChange(): void {
+    cachedStateAt = 0;
+    if (!cachedState) return;
+    let changed = false;
+    for (const ws of cachedState.workspaces) {
+      const nextJustFinished = justFinishedWorkspaces.has(ws.ref);
+      if (Boolean(ws.justFinished) !== nextJustFinished) {
+        ws.justFinished = nextJustFinished;
+        changed = true;
+      }
+    }
+    if (changed) {
+      const badgeCount = computeBadgeCount(cachedState.workspaces);
+      cachedState = {
+        ...cachedState,
+        badgeCount,
+        revision: computeStateRevision(
+          cachedState.health,
+          cachedState.workspaces,
+          cachedState.notifications,
+          {
+            caffeinate: Boolean(cachedState.caffeinate?.active),
+            badgeCount,
+            stale: Boolean(cachedState.staleSince),
+            enrichmentPending: Boolean(cachedState.enrichmentPending),
+          }
+        ),
+      };
+      if (sseClients.size > 0) {
+        pushStateToClients(cachedState, false);
+      }
+    }
+  }
+
+  function markWorkspaceSeen(workspaceRef?: string): void {
+    if (!workspaceRef) return;
+    const canonical = resolveCanonicalWorkspaceRef(workspaceRef);
+    const removed =
+      justFinishedWorkspaces.delete(canonical) || justFinishedWorkspaces.delete(workspaceRef);
+    if (removed) {
+      syncCachedStateAfterSeenChange();
+      scheduleStateBroadcast();
+    }
+  }
+
+  function computeBadgeCount(workspaces: WorkspaceSummary[]): number {
+    let count = 0;
+    for (const ws of workspaces) {
+      if (ws.status === 'needs_input' || ws.unreadCount > 0 || justFinishedWorkspaces.has(ws.ref)) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  function dispatchPushAlerts(alerts: PendingPushAlert[], badgeCount: number): void {
+    if (shuttingDown || alerts.length === 0) return;
+    if (!pushManager.hasSubscriptions() || sseClients.size > 0) return;
+
+    const now = Date.now();
+    for (const alert of alerts) {
+      const lastSent = lastPushSentByWorkspace.get(alert.workspaceRef) ?? 0;
+      if (now - lastSent < pushCooldownMs) continue;
+      lastPushSentByWorkspace.set(alert.workspaceRef, now);
+      void pushManager
+        .sendToAll({
+          title: alert.title,
+          body: alert.body,
+          badge: Math.max(1, badgeCount),
+          tag: alert.tag,
+          workspace: alert.workspaceRef,
+          surface: alert.surface,
+          urgency: alert.urgency,
+        })
+        .catch(() => {
+          // Best-effort push delivery
+        });
+    }
+  }
 
   function recordSurfaceSample(surfaceRef: string, text: string): boolean {
     const now = Date.now();
@@ -474,6 +800,91 @@ export function createBridgeServer(
         lastStaleClearAt.delete(clearKey);
       }
     }
+    for (const wsRef of Array.from(justFinishedWorkspaces)) {
+      if (!liveWorkspaceRefs.has(wsRef)) {
+        justFinishedWorkspaces.delete(wsRef);
+      }
+    }
+    for (const ws of rawSnap.workspaces) {
+      if (ws.status === 'working' || ws.status === 'needs_input') {
+        justFinishedWorkspaces.delete(ws.ref);
+      }
+    }
+
+    const pendingAlerts: PendingPushAlert[] = [];
+    if (rawSnap.health.cmuxReachable) {
+      if (!pushSeeded) {
+        if (!enrichmentPending) {
+          prevWorkspacePushStatus.clear();
+          for (const ws of rawSnap.workspaces) {
+            prevWorkspacePushStatus.set(ws.ref, {
+              status: ws.status,
+              unreadCount: ws.unreadCount,
+            });
+          }
+          pushSeeded = true;
+        }
+      } else {
+        for (const wsRef of Array.from(prevWorkspacePushStatus.keys())) {
+          if (!liveWorkspaceRefs.has(wsRef)) {
+            prevWorkspacePushStatus.delete(wsRef);
+            lastPushSentByWorkspace.delete(wsRef);
+          }
+        }
+        for (const ws of rawSnap.workspaces) {
+          const prev = prevWorkspacePushStatus.get(ws.ref);
+          const primaryAgent =
+            ws.surfaces.find(
+              (s) => s.role === 'agent' && (s.activity === 'needs_input' || s.activity === 'working')
+            ) ??
+            ws.surfaces.find((s) => s.role === 'agent') ??
+            ws.surfaces[0];
+          const agentName = ws.sidebar?.agents?.[0]?.kind || primaryAgent?.title || 'Agent';
+
+          const enteredNeedsInput =
+            ws.status === 'needs_input' &&
+            (prev ? prev.status !== 'needs_input' || ws.unreadCount > prev.unreadCount : true);
+          const finishedWorking = prev?.status === 'working' && ws.status === 'idle';
+
+          if (enteredNeedsInput) {
+            pendingAlerts.push({
+              workspaceRef: ws.ref,
+              title: ws.title,
+              body: `${agentName} needs your input`,
+              tag: `relay-ws-${ws.ref}`,
+              surface: primaryAgent?.ref,
+              urgency: 'high',
+            });
+          } else if (finishedWorking) {
+            if (!isWorkspaceActivelyViewed(ws.ref)) {
+              justFinishedWorkspaces.add(ws.ref);
+            }
+            pendingAlerts.push({
+              workspaceRef: ws.ref,
+              title: ws.title,
+              body: `${agentName} is ready`,
+              tag: `relay-ws-${ws.ref}`,
+              surface: primaryAgent?.ref,
+              urgency: 'normal',
+            });
+          }
+
+          prevWorkspacePushStatus.set(ws.ref, {
+            status: ws.status,
+            unreadCount: ws.unreadCount,
+          });
+        }
+      }
+    }
+
+    for (const ws of rawSnap.workspaces) {
+      ws.justFinished = justFinishedWorkspaces.has(ws.ref);
+    }
+
+    const badgeCount = computeBadgeCount(rawSnap.workspaces);
+    if (pendingAlerts.length > 0) {
+      dispatchPushAlerts(pendingAlerts, badgeCount);
+    }
 
     const caffState = caffeinate.getState();
     const healthWithEpoch = { ...rawSnap.health, bridgeEpoch };
@@ -483,8 +894,10 @@ export function createBridgeServer(
       enrichmentPending,
       health: healthWithEpoch,
       caffeinate: caffState,
+      badgeCount,
       revision: computeStateRevision(healthWithEpoch, rawSnap.workspaces, rawSnap.notifications, {
         caffeinate: caffState.active,
+        badgeCount,
         stale: Boolean(rawSnap.staleSince),
         enrichmentPending,
       }),
@@ -492,17 +905,33 @@ export function createBridgeServer(
   }
 
   let backgroundProbeRunning = false;
+  let probeRateLimitPauseUntil = 0;
+
+  function isRateLimitError(err: unknown): boolean {
+    if (err instanceof CmuxSocketRateLimitError) return true;
+    const msg = err instanceof Error ? err.message : String(err ?? '');
+    return /rate[\s_-]?limit/i.test(msg);
+  }
 
   async function runSurfaceProbes(
-    targets: Array<{ workspaceRef: string; surfaceRef: string }>
+    targets: Array<{ workspaceRef: string; surfaceRef: string }>,
+    pacingMs = 0
   ): Promise<boolean> {
     let anyChanged = false;
     let idx = 0;
+    let rateLimited = false;
     const workerCount = Math.min(SURFACE_PROBE_CONCURRENCY, targets.length);
     await Promise.all(
       Array.from({ length: workerCount }, async () => {
-        while (idx < targets.length && !shuttingDown) {
+        while (idx < targets.length && !shuttingDown && !rateLimited) {
           const target = targets[idx++];
+          if (idx > 1 && pacingMs > 0) {
+            await new Promise<void>((resolve) => {
+              const t = setTimeout(resolve, pacingMs);
+              t.unref?.();
+            });
+            if (shuttingDown || rateLimited) break;
+          }
           metrics.backgroundProbes += 1;
           try {
             // scrollback: false avoids cmux copying full scrollback buffers during activity probes
@@ -516,7 +945,13 @@ export function createBridgeServer(
             probeFailureBackoffUntil.delete(target.surfaceRef);
             const changed = recordSurfaceSample(target.surfaceRef, sample.text);
             if (changed) anyChanged = true;
-          } catch {
+          } catch (err) {
+            if (isRateLimitError(err)) {
+              // Respect cmux's per-connection rate limit: stop this background batch and pause probes
+              rateLimited = true;
+              probeRateLimitPauseUntil = Date.now() + SURFACE_PROBE_RATE_LIMIT_PAUSE_MS;
+              break;
+            }
             // Back off repeatedly failing candidates so they don't starve healthy surfaces
             probeFailureBackoffUntil.set(
               target.surfaceRef,
@@ -531,24 +966,33 @@ export function createBridgeServer(
 
   async function enrichSnapshot(
     rawSnap: StateSnapshot,
-    opts: { awaitProbes: boolean }
+    opts: { awaitProbes: boolean; force?: boolean }
   ): Promise<StateSnapshot> {
     const now = Date.now();
     const candidates: Array<{ workspaceRef: string; surfaceRef: string }> = [];
+    const watchedSurfaces = new Set<string>();
+    for (const sub of sseClients.values()) {
+      if (sub.surface) watchedSurfaces.add(sub.surface);
+    }
+
+    const probesPaused = !opts.awaitProbes && now < probeRateLimitPauseUntil;
 
     for (const ws of rawSnap.workspaces) {
       for (const surf of ws.surfaces) {
         const role = classifySurfaceRole(surf, ws.sidebar);
         surf.role = role;
         if (
+          !probesPaused &&
           rawSnap.health.cmuxReachable &&
           role === 'agent' &&
           (surf.type === 'terminal' || surf.type === 'agent-session')
         ) {
+          // Active SSE screen watchers already feed recordSurfaceSample() directly
+          if (!opts.awaitProbes && watchedSurfaces.has(surf.ref)) continue;
           const backoffUntil = probeFailureBackoffUntil.get(surf.ref) ?? 0;
           if (now < backoffUntil) continue;
           const cached = surfaceActivityMap.get(surf.ref);
-          if (!cached || now - cached.probedAt >= SURFACE_PROBE_TTL_MS) {
+          if (opts.force || !cached || now - cached.probedAt >= SURFACE_PROBE_TTL_MS) {
             candidates.push({ workspaceRef: ws.ref, surfaceRef: surf.ref });
           }
         }
@@ -566,15 +1010,16 @@ export function createBridgeServer(
 
     if (toProbe.length > 0) {
       if (opts.awaitProbes) {
-        await runSurfaceProbes(toProbe);
+        await runSurfaceProbes(toProbe, 0);
         return applyActivityAndFinalize(rawSnap, false);
       }
 
-      // Publish structural snapshot immediately; run probes asynchronously and broadcast if state changed
+      // Publish structural snapshot immediately; run probes gently paced in background
       const immediate = applyActivityAndFinalize(rawSnap, true);
       if (!backgroundProbeRunning && !shuttingDown) {
         backgroundProbeRunning = true;
-        void runSurfaceProbes(toProbe)
+        const pacingMs = config.mockMode ? 0 : SURFACE_PROBE_SPACING_MS;
+        void runSurfaceProbes(toProbe, pacingMs)
           .then((anyChanged) => {
             if (shuttingDown || !cachedState) return;
             const prevRev = cachedState.revision;
@@ -737,27 +1182,47 @@ export function createBridgeServer(
     }
   }
 
-  function fetchStructuralSnapshot(force: boolean): Promise<{ gen: number; rawSnap: StateSnapshot }> {
-    if (!force && structuralFlight) {
+  function fetchStructuralSnapshot(
+    force: boolean,
+    awaitSidebars: boolean
+  ): Promise<{ gen: number; rawSnap: StateSnapshot }> {
+    if (!force && awaitSidebars && structuralFlight) {
       return structuralFlight;
     }
     const gen = ++structuralGen;
+    const opts =
+      force || !awaitSidebars
+        ? {
+            ...(force ? { force: true } : {}),
+            ...(!awaitSidebars
+              ? {
+                  awaitSidebars: false,
+                  onSidebarsHydrated: () => scheduleStateBroadcast(),
+                }
+              : {}),
+          }
+        : undefined;
     const flight = client
-      .getState(force ? { force: true } : undefined)
+      .getState(opts)
       .then((rawSnap) => ({ gen, rawSnap }))
       .finally(() => {
         if (structuralFlight === flight) {
           structuralFlight = null;
         }
       });
-    structuralFlight = flight;
+    if (awaitSidebars) {
+      structuralFlight = flight;
+    }
     return flight;
   }
 
-  async function refreshState(opts: { awaitProbes?: boolean; force?: boolean } = {}): Promise<StateSnapshot> {
+  async function refreshState(
+    opts: { awaitProbes?: boolean; awaitSidebars?: boolean; force?: boolean } = {}
+  ): Promise<StateSnapshot> {
     const awaitProbes = opts.awaitProbes !== false;
-    const { gen, rawSnap } = await fetchStructuralSnapshot(Boolean(opts.force));
-    const snap = await enrichSnapshot(rawSnap, { awaitProbes });
+    const awaitSidebars = opts.awaitSidebars !== false;
+    const { gen, rawSnap } = await fetchStructuralSnapshot(Boolean(opts.force), awaitSidebars);
+    const snap = await enrichSnapshot(rawSnap, { awaitProbes, force: Boolean(opts.force) });
     if (gen >= latestCommittedGen) {
       latestCommittedGen = gen;
       cachedState = snap;
@@ -796,6 +1261,7 @@ export function createBridgeServer(
       snap = {
         revision: computeStateRevision(staleHealth, prevWs, prevNotifs, {
           caffeinate: caffeinate.getState().active,
+          badgeCount: cachedState?.badgeCount ?? 0,
           stale: true,
         }),
         bridgeEpoch,
@@ -803,6 +1269,7 @@ export function createBridgeServer(
         staleSince,
         health: staleHealth,
         caffeinate: caffeinate.getState(),
+        badgeCount: cachedState?.badgeCount ?? 0,
         workspaces: prevWs,
         notifications: prevNotifs,
       };
@@ -812,13 +1279,32 @@ export function createBridgeServer(
     pushStateToClients(snap, force);
   }
 
+  async function runBackgroundPushCheck(): Promise<void> {
+    if (shuttingDown || bgPushCheckRunning || !pushManager.hasSubscriptions()) return;
+    bgPushCheckRunning = true;
+    lastBgPushPollAt = Date.now();
+    try {
+      await refreshState({ awaitProbes: false });
+    } catch {
+      // Transient cmux errors during background push check are non-fatal
+    } finally {
+      bgPushCheckRunning = false;
+    }
+  }
+
   function scheduleStateBroadcast(): void {
-    if (shuttingDown || sseClients.size === 0 || stateDebounceTimer) return;
+    if (shuttingDown || (sseClients.size === 0 && !pushManager.hasSubscriptions()) || stateDebounceTimer) {
+      return;
+    }
     const elapsed = Date.now() - lastStateRefreshAt;
     const delay = Math.max(120, MIN_STATE_REFRESH_MS - elapsed);
     stateDebounceTimer = setTimeout(() => {
       stateDebounceTimer = null;
-      void broadcastState();
+      if (sseClients.size > 0) {
+        void broadcastState();
+      } else if (pushManager.hasSubscriptions()) {
+        void runBackgroundPushCheck();
+      }
     }, delay);
     stateDebounceTimer.unref?.();
   }
@@ -1161,7 +1647,10 @@ export function createBridgeServer(
       }
       st.burstDelays = [];
       if (!shuttingDown && currentSubs.length > 0) {
-        scheduleWatcherDeadline(st, config.screenIdlePollMs);
+        const retryMs = isRateLimitError(err)
+          ? SCREEN_RATE_LIMIT_RETRY_MS
+          : config.screenIdlePollMs;
+        scheduleWatcherDeadline(st, retryMs);
       }
     }
   }
@@ -1298,7 +1787,10 @@ export function createBridgeServer(
 
       const etag = `"${asset.etagBase}-${encoding}"`;
       const cacheControl =
-        cleanPath === '/index.html' || cleanPath === '/sw.js'
+        cleanPath === '/index.html' ||
+        cleanPath === '/sw.js' ||
+        cleanPath === '/app.js' ||
+        cleanPath === '/styles.css'
           ? 'no-cache'
           : 'public, max-age=300';
 
@@ -1601,7 +2093,11 @@ export function createBridgeServer(
       if (pathname === '/api/state' && method === 'GET') {
         const fast = url.searchParams.get('fast') === '1';
         const force = url.searchParams.get('force') === '1';
-        const state = await refreshState({ awaitProbes: !fast, force });
+        const state = await refreshState({
+          awaitProbes: !fast,
+          awaitSidebars: !fast,
+          force,
+        });
         sendJson(res, 200, state);
         return;
       }
@@ -1637,6 +2133,9 @@ export function createBridgeServer(
 
         const surface = asNonEmptyString(url.searchParams.get('surface'));
         const workspace = asNonEmptyString(url.searchParams.get('workspace'));
+        if (workspace) {
+          markWorkspaceSeen(workspace);
+        }
         const linesRaw = Number.parseInt(url.searchParams.get('lines') ?? '200', 10);
         const lines = Number.isFinite(linesRaw) ? Math.max(20, Math.min(linesRaw, 1500)) : 200;
         const selectionGenRaw = Number.parseInt(url.searchParams.get('selectionGen') ?? '0', 10);
@@ -1647,8 +2146,10 @@ export function createBridgeServer(
 
         let initialState: StateSnapshot;
         try {
-          // Never block initial SSE first-paint behind slow cold-surface probes
-          initialState = getFreshCachedState() ?? (await refreshState({ awaitProbes: false }));
+          // Never block initial SSE first-paint behind slow cold-surface probes or sidebar CLI spawns
+          initialState =
+            getFreshCachedState() ??
+            (await refreshState({ awaitProbes: false, awaitSidebars: false }));
         } catch (err) {
           releasePending();
           sendJson(res, 503, {
@@ -1725,6 +2226,8 @@ export function createBridgeServer(
           formatSseFrame('ready', {
             clientId,
             bridgeEpoch,
+            authRequired: Boolean(config.bridgeToken) || config.allowedTailscaleUsers.length > 0,
+            caffeinate: caffeinate.getState(),
             delta: wantDelta,
             selectionGen,
           }),
@@ -1762,7 +2265,10 @@ export function createBridgeServer(
                   error: err instanceof Error ? err.message : String(err),
                 })
               );
-              scheduleWatcherDeadline(st, config.screenIdlePollMs);
+              const retryMs = isRateLimitError(err)
+                ? SCREEN_RATE_LIMIT_RETRY_MS
+                : config.screenIdlePollMs;
+              scheduleWatcherDeadline(st, retryMs);
             }
           }
         }
@@ -1820,6 +2326,9 @@ export function createBridgeServer(
         sub.workspace = nextWorkspace;
         sub.surface = nextSurface;
         sub.lines = nextLines;
+        if (nextWorkspace) {
+          markWorkspaceSeen(nextWorkspace);
+        }
         sub.selectionGen = nextGen;
         sub.lastScreenSurface = undefined;
         sub.lastScreenHash = undefined;
@@ -1860,7 +2369,10 @@ export function createBridgeServer(
                   error: err instanceof Error ? err.message : String(err),
                 })
               );
-              scheduleWatcherDeadline(st, config.screenIdlePollMs);
+              const retryMs = isRateLimitError(err)
+                ? SCREEN_RATE_LIMIT_RETRY_MS
+                : config.screenIdlePollMs;
+              scheduleWatcherDeadline(st, retryMs);
             });
         }
 
@@ -1878,6 +2390,9 @@ export function createBridgeServer(
         if (!surface) {
           sendJson(res, 400, { ok: false, error: 'Missing required query param: surface' });
           return;
+        }
+        if (workspace) {
+          markWorkspaceSeen(workspace);
         }
         const linesRaw = Number.parseInt(url.searchParams.get('lines') ?? '200', 10);
         const lines = Number.isFinite(linesRaw) ? Math.max(20, Math.min(linesRaw, 1500)) : 200;
@@ -1933,6 +2448,17 @@ export function createBridgeServer(
         return;
       }
 
+      if (pathname === '/api/fs/dirs' && method === 'GET') {
+        const q = url.searchParams.get('q');
+        const state = getFreshCachedState();
+        const result = await listDirectorySuggestions(q, {
+          mockMode: config.mockMode,
+          workspaces: state?.workspaces ?? [],
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
       if (pathname === '/api/send' && method === 'POST') {
         const body = await readJsonBody(req);
         const surface = asNonEmptyString(body.surface);
@@ -1950,6 +2476,7 @@ export function createBridgeServer(
         const submit = body.submit !== false;
         const force = body.force === true;
         await client.sendText({ workspace, surface, text, mode, submit, force });
+        if (workspace) markWorkspaceSeen(workspace);
         // Targeted post-mutation poll + short echo follow-up burst on ONLY the mutated surface
         triggerSurfacePoll(surface, { workspace, burst: true, priority: 'interactive' });
         scheduleStateBroadcast();
@@ -1968,6 +2495,7 @@ export function createBridgeServer(
         }
         const force = body.force !== false;
         await client.sendKey({ workspace, surface, key, force });
+        if (workspace) markWorkspaceSeen(workspace);
         // Targeted post-mutation poll + short echo follow-up burst on ONLY the mutated surface
         triggerSurfacePoll(surface, { workspace, burst: true, priority: 'interactive' });
         scheduleStateBroadcast();
@@ -1995,6 +2523,7 @@ export function createBridgeServer(
           return;
         }
         await client.selectWorkspace(workspace);
+        markWorkspaceSeen(workspace);
         scheduleStateBroadcast();
         sendJson(res, 200, { ok: true });
         return;
@@ -2016,13 +2545,103 @@ export function createBridgeServer(
 
       if (pathname === '/api/notifications/read' && method === 'POST') {
         const body = await readJsonBody(req);
-        await client.markNotificationRead({
-          id: asNonEmptyString(body.id),
-          workspace: asNonEmptyString(body.workspace),
-          all: body.all === true,
-        });
+        const wsRef = asNonEmptyString(body.workspace);
+        const notifId = asNonEmptyString(body.id);
+        const markAll = body.all === true;
+        const canonicalWsRef = wsRef ? resolveCanonicalWorkspaceRef(wsRef) : undefined;
+        const cachedWs = canonicalWsRef
+          ? cachedState?.workspaces.find((w) => w.ref === canonicalWsRef)
+          : undefined;
+        const shouldCallCmux =
+          markAll ||
+          Boolean(notifId) ||
+          !wsRef ||
+          !cachedWs ||
+          cachedWs.unreadCount > 0;
+
+        if (shouldCallCmux) {
+          await client.markNotificationRead({
+            id: notifId,
+            workspace: wsRef,
+            all: markAll,
+          });
+        }
+        if (markAll) {
+          if (justFinishedWorkspaces.size > 0) {
+            justFinishedWorkspaces.clear();
+            syncCachedStateAfterSeenChange();
+          }
+        } else if (wsRef) {
+          markWorkspaceSeen(wsRef);
+        }
         scheduleStateBroadcast();
         sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (pathname === '/api/push/config' && method === 'GET') {
+        const info = await pushManager.getPublicConfig();
+        sendJson(res, 200, { ok: true, ...info });
+        return;
+      }
+
+      if (pathname === '/api/push/subscribe' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const rawSub = body.subscription ?? body;
+        let result: { endpoint: string; subscriptionCount: number };
+        try {
+          result = await pushManager.subscribe(rawSub, {
+            identity: auth.identity,
+            userAgent:
+              typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : undefined,
+          });
+        } catch (err) {
+          sendJson(res, 400, {
+            ok: false,
+            error: err instanceof Error ? err.message : 'Invalid push subscription',
+          });
+          return;
+        }
+        if (!pushSeeded && cachedState?.health.cmuxReachable) {
+          for (const ws of cachedState.workspaces) {
+            prevWorkspacePushStatus.set(ws.ref, {
+              status: ws.status,
+              unreadCount: ws.unreadCount,
+            });
+          }
+          pushSeeded = true;
+        }
+        sendJson(res, 200, { ok: true, ...result });
+        return;
+      }
+
+      if (pathname === '/api/push/unsubscribe' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const endpoint = asNonEmptyString(body.endpoint);
+        if (!endpoint) {
+          sendJson(res, 400, { ok: false, error: 'Missing required field: endpoint' });
+          return;
+        }
+        const result = await pushManager.unsubscribe(endpoint);
+        sendJson(res, 200, { ok: true, ...result });
+        return;
+      }
+
+      if (pathname === '/api/push/test' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const endpoint = asNonEmptyString(body.endpoint);
+        const badge = Math.max(0, cachedState?.badgeCount ?? 0);
+        const payload: PushPayload = {
+          title: 'Relay alerts active',
+          body: 'You’ll be notified when agents finish or need input.',
+          badge: badge > 0 ? badge : 1,
+          tag: 'relay-test',
+          urgency: 'normal',
+        };
+        const result = endpoint
+          ? await pushManager.sendToEndpoint(endpoint, payload)
+          : await pushManager.sendToAll(payload);
+        sendJson(res, 200, { ok: true, ...result });
         return;
       }
 
@@ -2113,6 +2732,8 @@ export function createBridgeServer(
         }
       });
 
+      await pushManager.init();
+
       stopEventStream = client.startEventStream((event) => {
         // Lazily serialize cmux event frames ONLY if at least one client opted into them
         let frame: string | null = null;
@@ -2128,9 +2749,20 @@ export function createBridgeServer(
       });
 
       statePollTimer = setInterval(() => {
-        void broadcastState();
+        if (sseClients.size > 0) {
+          void broadcastState();
+        } else if (
+          pushManager.hasSubscriptions() &&
+          Date.now() - lastBgPushPollAt >= pushBgPollMs
+        ) {
+          void runBackgroundPushCheck();
+        }
       }, config.statePollMs);
       statePollTimer.unref?.();
+
+      if (pushManager.hasSubscriptions()) {
+        void runBackgroundPushCheck();
+      }
 
       keepAliveTimer = setInterval(() => {
         sessions.prune();

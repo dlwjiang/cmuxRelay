@@ -1,9 +1,12 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
+import os from 'node:os';
+import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import {
   CmuxSocketAuthError,
   CmuxSocketClient,
+  CmuxSocketRateLimitError,
   CmuxSocketTransportError,
   CmuxSocketUnsupportedError,
   parseEventFrameRecord,
@@ -669,6 +672,7 @@ export class RealCmuxClient implements CmuxClient {
   private lastNotificationsAt = 0;
   private readonly sidebarCache = new Map<string, CachedSidebarEntry & { fetchedGen: number }>();
   private readonly sidebarDirtyGen = new Map<string, number>();
+  private readonly sidebarHydrationInFlight = new Set<string>();
   private sidebarEventSeq = 1;
   private allSidebarsGen = 1;
   private lastEventBootId?: string;
@@ -1244,8 +1248,13 @@ export class RealCmuxClient implements CmuxClient {
     }
   }
 
-  async getState(options?: { force?: boolean }): Promise<StateSnapshot> {
+  async getState(options?: {
+    force?: boolean;
+    awaitSidebars?: boolean;
+    onSidebarsHydrated?: () => void;
+  }): Promise<StateSnapshot> {
     const force = options?.force === true;
+    const awaitSidebars = options?.awaitSidebars !== false;
     const meta = this.socketClient.getSocketPath()
       ? this.getKnownMeta()
       : await this.getMeta(false);
@@ -1384,61 +1393,121 @@ export class RealCmuxClient implements CmuxClient {
       }
 
       if (remainingForCli.length > 0) {
-        await runWithConcurrency(
-          remainingForCli,
-          SIDEBAR_CONCURRENCY,
-          async ({ ws, requiredGen, bulkPartial }) => {
-            this.metrics.sidebarFetches += 1;
-            try {
-              // Prefer canonical UUID when known so cmux skips workspace.list ref resolution
-              const targetWs = ws.uuid ?? ws.ref;
-              const rawText = await this.runCli(['sidebar-state', '--workspace', targetWs], {
-                timeoutMs: 4000,
-                priority: 'background',
-              });
-              const parsed = parseSidebarState(rawText);
-              const merged: SidebarMetadata = bulkPartial
-                ? {
-                    ...parsed,
-                    cwd: parsed.cwd ?? bulkPartial.cwd,
-                    gitBranch: parsed.gitBranch ?? bulkPartial.gitBranch,
-                    pr: parsed.pr ?? bulkPartial.pr,
-                    ports: parsed.ports.length > 0 ? parsed.ports : bulkPartial.ports,
-                  }
-                : parsed;
+        const hydrateOne = async ({
+          ws,
+          requiredGen,
+          bulkPartial,
+        }: {
+          ws: WorkspaceSummary;
+          requiredGen: number;
+          bulkPartial?: SidebarMetadata;
+        }): Promise<boolean> => {
+          this.metrics.sidebarFetches += 1;
+          try {
+            // Prefer canonical UUID when known so cmux skips workspace.list ref resolution
+            const targetWs = ws.uuid ?? ws.ref;
+            const rawText = await this.runCli(['sidebar-state', '--workspace', targetWs], {
+              timeoutMs: 4000,
+              priority: 'background',
+            });
+            const parsed = parseSidebarState(rawText);
+            const merged: SidebarMetadata = bulkPartial
+              ? {
+                  ...parsed,
+                  cwd: parsed.cwd ?? bulkPartial.cwd,
+                  gitBranch: parsed.gitBranch ?? bulkPartial.gitBranch,
+                  pr: parsed.pr ?? bulkPartial.pr,
+                  ports: parsed.ports.length > 0 ? parsed.ports : bulkPartial.ports,
+                }
+              : parsed;
+            this.sidebarCache.set(ws.ref, {
+              sidebar: merged,
+              fetchedAt: Date.now(),
+              fetchedGen: requiredGen,
+            });
+            ws.sidebar = merged;
+            ws.status = deriveWorkspaceStatus(ws.sidebar, ws.unreadCount);
+            return true;
+          } catch {
+            if (bulkPartial) {
               this.sidebarCache.set(ws.ref, {
-                sidebar: merged,
+                sidebar: bulkPartial,
                 fetchedAt: Date.now(),
                 fetchedGen: requiredGen,
               });
-              ws.sidebar = merged;
+              ws.sidebar = bulkPartial;
               ws.status = deriveWorkspaceStatus(ws.sidebar, ws.unreadCount);
-            } catch {
-              if (bulkPartial) {
-                this.sidebarCache.set(ws.ref, {
-                  sidebar: bulkPartial,
-                  fetchedAt: Date.now(),
-                  fetchedGen: requiredGen,
-                });
-                ws.sidebar = bulkPartial;
-                ws.status = deriveWorkspaceStatus(ws.sidebar, ws.unreadCount);
-                return;
-              }
-              const fallback: SidebarMetadata = {
-                available: false,
-                cwd: ws.sidebar.cwd,
-                gitBranch: ws.sidebar.gitBranch,
-                ports: [],
-                progress: null,
-                statuses: [],
-                agents: [],
-                logs: [],
+              return true;
+            }
+            const fallback: SidebarMetadata = {
+              available: false,
+              cwd: ws.sidebar.cwd,
+              gitBranch: ws.sidebar.gitBranch,
+              ports: [],
+              progress: null,
+              statuses: [],
+              agents: [],
+              logs: [],
+            };
+            ws.sidebar = fallback;
+            ws.status = deriveWorkspaceStatus(fallback, ws.unreadCount);
+            return false;
+          }
+        };
+
+        if (awaitSidebars) {
+          await runWithConcurrency(remainingForCli, SIDEBAR_CONCURRENCY, hydrateOne);
+        } else {
+          // Non-blocking fast first-paint: immediately use bulk socket snapshot / prior cached sidebar,
+          // and hydrate full CLI sidebar-state asynchronously in the background.
+          const toHydrate: typeof remainingForCli = [];
+          for (const item of remainingForCli) {
+            const prev = this.sidebarCache.get(item.ws.ref)?.sidebar;
+            if (item.bulkPartial && prev) {
+              item.ws.sidebar = {
+                ...prev,
+                cwd: item.bulkPartial.cwd ?? prev.cwd,
+                gitBranch: item.bulkPartial.gitBranch ?? prev.gitBranch,
+                pr: item.bulkPartial.pr ?? prev.pr,
+                ports: item.bulkPartial.ports.length > 0 ? item.bulkPartial.ports : prev.ports,
               };
-              ws.sidebar = fallback;
-              ws.status = deriveWorkspaceStatus(fallback, ws.unreadCount);
+              item.ws.status = deriveWorkspaceStatus(item.ws.sidebar, item.ws.unreadCount);
+            } else if (item.bulkPartial) {
+              item.ws.sidebar = item.bulkPartial;
+              item.ws.status = deriveWorkspaceStatus(item.ws.sidebar, item.ws.unreadCount);
+            } else if (prev) {
+              item.ws.sidebar = prev;
+              item.ws.status = deriveWorkspaceStatus(item.ws.sidebar, item.ws.unreadCount);
+            }
+            if (!this.sidebarHydrationInFlight.has(item.ws.ref)) {
+              this.sidebarHydrationInFlight.add(item.ws.ref);
+              toHydrate.push(item);
             }
           }
-        );
+          if (toHydrate.length > 0) {
+            const onHydrated = options?.onSidebarsHydrated;
+            void (async () => {
+              let anyUpdated = false;
+              try {
+                await runWithConcurrency(toHydrate, SIDEBAR_CONCURRENCY, async (item) => {
+                  try {
+                    const updated = await hydrateOne(item);
+                    if (updated) anyUpdated = true;
+                  } finally {
+                    this.sidebarHydrationInFlight.delete(item.ws.ref);
+                  }
+                });
+              } finally {
+                for (const item of toHydrate) {
+                  this.sidebarHydrationInFlight.delete(item.ws.ref);
+                }
+                if (anyUpdated && onHydrated) {
+                  onHydrated();
+                }
+              }
+            })();
+          }
+        }
       }
     }
 
@@ -1481,12 +1550,29 @@ export class RealCmuxClient implements CmuxClient {
       return parts.length > lines ? parts.slice(-lines).join('\n') : raw;
     };
 
-    const sockRes = await this.trySocketRead<Record<string, unknown>>(
-      'surface.read_text',
-      sockParams,
-      6000,
-      priority
-    );
+    const maxRateLimitRetries = priority === 'interactive' ? 2 : 0;
+    const rateLimitBackoffsMs = [260, 550];
+    let sockRes: { ok: true; result: Record<string, unknown> } | { ok: false } = { ok: false };
+    for (let attempt = 0; ; attempt++) {
+      try {
+        sockRes = await this.trySocketRead<Record<string, unknown>>(
+          'surface.read_text',
+          sockParams,
+          6000,
+          priority
+        );
+        break;
+      } catch (err) {
+        if (err instanceof CmuxSocketRateLimitError && attempt < maxRateLimitRetries) {
+          await new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, rateLimitBackoffsMs[attempt] ?? 500);
+            t.unref?.();
+          });
+          continue;
+        }
+        throw err;
+      }
+    }
     if (sockRes.ok && sockRes.result && typeof sockRes.result === 'object') {
       let decodedText = '';
       if (typeof sockRes.result.text === 'string') {
@@ -1591,7 +1677,15 @@ export class RealCmuxClient implements CmuxClient {
   async newWorkspace(options: NewWorkspaceOptions): Promise<{ raw: string }> {
     const args = ['new-workspace'];
     if (options.name) args.push('--name', options.name);
-    if (options.cwd) args.push('--cwd', options.cwd);
+    if (options.cwd) {
+      const expandedCwd =
+        options.cwd === '~'
+          ? os.homedir()
+          : options.cwd.startsWith('~/')
+            ? path.join(os.homedir(), options.cwd.slice(2))
+            : options.cwd;
+      args.push('--cwd', expandedCwd);
+    }
     if (options.command) args.push('--command', options.command);
     const raw = (
       await this.runCli(args, { timeoutMs: 8000, isMutation: true, priority: 'interactive' })

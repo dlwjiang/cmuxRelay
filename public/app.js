@@ -10,6 +10,7 @@ const HIGHLIGHT_CACHE_MAX = 1500;
 const highlightLineCache = new Map();
 const SURFACE_SCREEN_CACHE_MAX = 24;
 const surfaceScreenCache = new Map();
+const SNAPSHOT_CACHE_KEY = 'cmux_last_snapshot_v1';
 
 const TERMINAL_LOADING_QUIPS = [
   'Tuning into the PTY…',
@@ -45,17 +46,36 @@ const appState = {
   caffeinateSupported: false,
   caffeinateActive: false,
   caffeinateBusy: false,
+  pushSupported: false,
+  pushActive: false,
+  pushBusy: false,
+  pushEndpoint: null,
+  pushSyncedServer: false,
+  lastSyncedBadge: null,
+  pendingOpenTarget: null,
   sendingPrompt: false,
+  sendingAction: null,
+  refreshBusy: false,
+  markAllBusy: false,
+  newWsBusy: false,
+  authBusy: false,
+  logoutBusy: false,
   screenText: '',
   terminalLines: [],
   renderedTerminalLines: [],
   terminalLineMeta: [],
   terminalShowingPlaceholder: false,
+  dockedHiddenNodes: [],
+  lastDockedStatusHtml: '',
   pendingTerminalDirty: false,
   pendingTerminalFullSync: false,
   terminalRafId: null,
   loadingQuipTimer: null,
   loadingSpinnerTimer: null,
+  screenLoadRetryTimer: null,
+  terminalWaveRafId: null,
+  terminalWaveEntries: null,
+  consecutiveScreenErrors: 0,
   draftsBySurface: new Map(),
   screenFetchedAt: null,
   pinnedBottom: true,
@@ -71,27 +91,40 @@ const appState = {
   healthProbeInFlight: false,
   toastTimer: null,
   resyncInFlight: false,
+  connectionStatus: 'idle',
+  connectionText: 'Connecting',
 };
 
 const els = {
+  app: $('app'),
   authOverlay: $('auth-overlay'),
   authForm: $('auth-form'),
   authTokenInput: $('auth-token-input'),
   authError: $('auth-error'),
+  authSubmitBtn: $('auth-submit-btn'),
   newWsOverlay: $('new-ws-overlay'),
   newWsForm: $('new-ws-form'),
   wsNameInput: $('ws-name-input'),
   wsCwdInput: $('ws-cwd-input'),
+  wsCwdUpBtn: $('ws-cwd-up-btn'),
+  wsCwdHelper: $('ws-cwd-helper'),
+  wsCwdBases: $('ws-cwd-bases'),
+  wsCwdSuggestions: $('ws-cwd-suggestions'),
   wsCmdInput: $('ws-cmd-input'),
   newWsError: $('new-ws-error'),
+  newWsSubmitBtn: $('new-ws-submit-btn'),
 
   deckView: $('deck-view'),
   deckScroll: $('deck-scroll'),
   deckPtr: $('deck-ptr'),
+  deckLoading: $('deck-loading'),
+  deckLoadingText: $('deck-loading-text'),
   surfaceView: $('surface-view'),
+  pushToggleBtn: $('push-toggle-btn'),
   awakeToggleBtn: $('awake-toggle-btn'),
   themeToggleBtn: $('theme-toggle-btn'),
   themeIcon: $('theme-icon'),
+  refreshBtn: $('refresh-btn'),
   logoutBtn: $('logout-btn'),
   connPill: $('conn-pill'),
   connText: $('conn-text'),
@@ -116,8 +149,11 @@ const els = {
   detailStatusDot: $('detail-status-dot'),
   detailTitle: $('detail-title'),
   detailSubtitle: $('detail-subtitle'),
+  detailConnPill: $('detail-conn-pill'),
+  detailConnText: $('detail-conn-text'),
   surfaceStrip: $('surface-strip'),
   surfaceWarningBanner: $('surface-warning-banner'),
+  rawKeysStrip: document.querySelector('.raw-keys-strip'),
 
   terminalPtr: $('terminal-ptr'),
   terminalPtrBottom: $('terminal-ptr-bottom'),
@@ -126,9 +162,12 @@ const els = {
   terminalOutput: $('terminal-output'),
   jumpBottomBtn: $('jump-bottom-btn'),
 
+  composerStatus: $('composer-status'),
+  composerStatusText: $('composer-status-text'),
   composerForm: $('composer-form'),
   promptInput: $('prompt-input'),
   sendBtn: $('send-btn'),
+  terminalStatusbarDock: $('terminal-statusbar-dock'),
   toast: $('toast'),
 };
 
@@ -170,22 +209,98 @@ applyTheme(appState.theme);
 applyTermFontSizeToElement(appState.termFontSize);
 
 if ('serviceWorker' in navigator) {
+  const hadController = Boolean(navigator.serviceWorker.controller);
+  let swReloading = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController || swReloading) return;
+    swReloading = true;
+    window.location.reload();
+  });
+  navigator.serviceWorker.addEventListener('message', (event) => {
+    const msg = event.data;
+    if (!msg || msg.type !== 'relay_open_target') return;
+    if (msg.workspace || msg.surface) {
+      appState.pendingOpenTarget = {
+        workspace: msg.workspace || null,
+        surface: msg.surface || null,
+      };
+      if (appState.snapshot) {
+        openPendingTargetIfReady(appState.snapshot);
+      }
+    }
+  });
   navigator.serviceWorker.register('/sw.js').catch(() => {});
 }
 
-function showToast(message) {
+function saveCachedSnapshot(snapshot) {
+  try {
+    if (!snapshot || !snapshot.health?.cmuxReachable) return;
+    localStorage.setItem(SNAPSHOT_CACHE_KEY, JSON.stringify(snapshot));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function loadCachedSnapshot() {
+  try {
+    const raw = localStorage.getItem(SNAPSHOT_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || !Array.isArray(parsed.workspaces)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function clearCachedSnapshot() {
+  try {
+    localStorage.removeItem(SNAPSHOT_CACHE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+function showToast(message, tone = 'info') {
   els.toast.textContent = message;
+  els.toast.classList.toggle('toast-warn', tone === 'warn');
   els.toast.classList.remove('hidden');
   clearTimeout(appState.toastTimer);
   appState.toastTimer = setTimeout(() => {
     els.toast.classList.add('hidden');
-  }, 2500);
+  }, tone === 'warn' ? 3200 : 2500);
+}
+
+function isSessionLive() {
+  return appState.connectionStatus === 'ok' && appState.connectionText === 'Live';
 }
 
 function setConnection(status, text) {
+  appState.connectionStatus = status;
+  appState.connectionText = text;
   const dot = els.connPill.querySelector('.dot');
   if (dot) dot.className = `dot dot-${status}`;
   els.connText.textContent = text;
+  if (els.deckView) {
+    els.deckView.classList.toggle('deck-offline', !isSessionLive());
+  }
+  if (!appState.snapshot && els.deckLoading && els.deckLoadingText) {
+    if (status === 'error') {
+      els.deckLoadingText.textContent =
+        text === 'Forbidden'
+          ? 'Access denied by Tailscale allowlist'
+          : 'Mac offline — retrying connection…';
+    } else if (text === 'Locked') {
+      els.deckLoadingText.textContent = 'Sign in to connect to your Mac…';
+    } else if (text === 'Reconnecting') {
+      els.deckLoadingText.textContent = 'Reconnecting to your Mac…';
+    } else {
+      els.deckLoadingText.textContent = 'Connecting to your Mac…';
+    }
+  }
+  if (appState.selectedSurface) {
+    syncControlLockState();
+  }
 }
 
 function formatClock(iso) {
@@ -229,6 +344,7 @@ function handleBridgeEpoch(epoch) {
 function showForbidden(reason) {
   stopTerminalLoading();
   surfaceScreenCache.clear();
+  clearCachedSnapshot();
   disconnectStream({ disarm: true });
   els.authOverlay.classList.add('hidden');
   els.forbiddenBanner.innerHTML = '';
@@ -238,12 +354,14 @@ function showForbidden(reason) {
   msg.textContent = reason || 'Your Tailscale account is not in ALLOWED_TAILSCALE_USERS.';
   els.forbiddenBanner.append(strong, msg);
   els.forbiddenBanner.classList.remove('hidden');
+  if (els.deckLoading) els.deckLoading.classList.add('hidden');
   setConnection('error', 'Forbidden');
 }
 
 function showAuthPrompt(message) {
   stopTerminalLoading();
   surfaceScreenCache.clear();
+  clearCachedSnapshot();
   disconnectStream({ disarm: true });
   els.forbiddenBanner.classList.add('hidden');
   if (message) {
@@ -534,7 +652,8 @@ function getWorkspaceSummaryText(ws) {
   if (labels.length > 0) {
     return labels.join(' · ');
   }
-  return 'Ready';
+  if (ws.justFinished) return 'Finished · ready for review';
+  return 'Standby';
 }
 
 function getWorkspaceTimestamp(ws) {
@@ -560,17 +679,144 @@ function isControlReady() {
   return Boolean(key) && appState.screenConfirmedFor === key;
 }
 
-function syncControlLockState() {
+function getControlLockInfo() {
   const surf = getSelectedSurfaceObj();
   const key = surf ? surf.uuid || surf.ref : null;
   const confirmed = Boolean(key) && appState.screenConfirmedFor === key;
-  const ready = Boolean(surf) && confirmed && !appState.sendingPrompt;
+
+  if (appState.sendingPrompt) {
+    const isKey = typeof appState.sendingAction === 'string' && appState.sendingAction.startsWith('key:');
+    return {
+      locked: true,
+      sending: true,
+      tone: 'info',
+      spinner: true,
+      dotClass: 'dot-working',
+      shortLabel: 'Sending',
+      detailText: isKey ? 'Sending key to terminal…' : 'Sending message…',
+      toastText: 'Sending in progress…',
+    };
+  }
+
+  if (appState.snapshot && appState.selectedSurface && !surf) {
+    return {
+      locked: true,
+      sending: false,
+      tone: 'error',
+      spinner: false,
+      dotClass: 'dot-error',
+      shortLabel: 'Ended',
+      detailText: 'Surface is no longer active',
+      toastText: 'This surface is no longer active in cmux',
+    };
+  }
+
+  if (!isSessionLive()) {
+    const label = appState.connectionText || 'Offline';
+    if (appState.connectionStatus === 'error') {
+      return {
+        locked: true,
+        sending: false,
+        tone: 'error',
+        spinner: false,
+        dotClass: 'dot-error',
+        shortLabel: label,
+        detailText: 'Mac offline — controls paused',
+        toastText: 'Mac is offline — reconnect cmux to send input',
+      };
+    }
+    if (appState.connectionStatus === 'warn') {
+      return {
+        locked: true,
+        sending: false,
+        tone: 'warn',
+        spinner: true,
+        dotClass: 'dot-warn',
+        shortLabel: label,
+        detailText: 'Connection stale — waiting for Live sync…',
+        toastText: 'Connection is stale — waiting for Live sync',
+      };
+    }
+    return {
+      locked: true,
+      sending: false,
+      tone: 'info',
+      spinner: label !== 'Locked',
+      dotClass: 'dot-idle',
+      shortLabel: label,
+      detailText: label === 'Locked' ? 'Session locked — sign in to continue' : 'Reconnecting to Mac…',
+      toastText: label === 'Locked' ? 'Sign in to continue' : 'Reconnecting to Mac — wait for Live sync',
+    };
+  }
+
+  if (!surf || !confirmed) {
+    return {
+      locked: true,
+      sending: false,
+      tone: 'info',
+      spinner: true,
+      dotClass: 'dot-idle',
+      shortLabel: 'Syncing',
+      detailText: 'Syncing live terminal…',
+      toastText: 'Syncing live terminal — ready in a moment',
+    };
+  }
+
+  return {
+    locked: false,
+    sending: false,
+    tone: 'info',
+    spinner: false,
+    dotClass: 'dot-ok',
+    shortLabel: 'Live',
+    detailText: '',
+    toastText: '',
+  };
+}
+
+function syncControlLockState() {
+  const surf = getSelectedSurfaceObj();
+  const lock = getControlLockInfo();
+  const ready = !lock.locked;
 
   for (let i = 0; i < keyButtons.length; i++) {
-    keyButtons[i].disabled = !ready;
+    const btn = keyButtons[i];
+    btn.disabled = !ready;
+    const keyName = btn.dataset.key || '';
+    btn.classList.toggle('is-loading', appState.sendingPrompt && appState.sendingAction === `key:${keyName}`);
   }
-  els.promptInput.disabled = !Boolean(surf) || !confirmed || appState.sendingPrompt;
+  if (els.rawKeysStrip) {
+    els.rawKeysStrip.classList.toggle('is-locked', lock.locked);
+  }
+
+  const sendingText = appState.sendingPrompt && appState.sendingAction === 'text';
+  els.promptInput.disabled = !ready;
   els.sendBtn.disabled = !ready || els.promptInput.value.trim().length === 0;
+  els.sendBtn.classList.toggle('is-loading', sendingText);
+  els.sendBtn.setAttribute('aria-busy', sendingText ? 'true' : 'false');
+  els.composerForm.classList.toggle('is-locked', lock.locked && !lock.sending);
+  els.composerForm.classList.toggle('is-sending', lock.sending);
+
+  if (els.detailConnPill && els.detailConnText) {
+    const showDetailPill = Boolean(appState.selectedSurface) && lock.locked;
+    els.detailConnPill.classList.toggle('hidden', !showDetailPill);
+    if (showDetailPill) {
+      const dot = els.detailConnPill.querySelector('.dot');
+      if (dot) dot.className = `dot ${lock.dotClass}`;
+      els.detailConnText.textContent = lock.shortLabel;
+    }
+  }
+
+  if (els.composerStatus && els.composerStatusText) {
+    const showStatus = Boolean(appState.selectedSurface) && lock.locked && Boolean(lock.detailText);
+    els.composerStatus.classList.toggle('hidden', !showStatus);
+    if (showStatus) {
+      els.composerStatus.classList.toggle('has-spinner', lock.spinner);
+      els.composerStatus.classList.toggle('is-warn', lock.tone === 'warn');
+      els.composerStatus.classList.toggle('is-error', lock.tone === 'error');
+      els.composerStatusText.textContent = lock.detailText;
+    }
+  }
 
   if (!appState.selectedSurface) {
     els.surfaceWarningBanner.classList.add('hidden');
@@ -629,20 +875,34 @@ function renderHealthBanner(snapshot) {
   }
 }
 
+function isWorkspaceExplicitNeedsInput(ws) {
+  if (!ws) return false;
+  if ((ws.surfaces || []).some((s) => s.activity === 'needs_input')) return true;
+  return ws.status === 'needs_input' && (ws.unreadCount || 0) === 0;
+}
+
+function isWorkspaceAttention(ws) {
+  if (!ws) return false;
+  return ws.status === 'needs_input' || (ws.unreadCount || 0) > 0 || Boolean(ws.justFinished);
+}
+
 function renderTeamPulse(workspaces) {
-  let attention = 0;
+  let needsInput = 0;
+  let doneUnseen = 0;
   let working = 0;
-  let ready = 0;
+  let standby = 0;
   for (const ws of workspaces) {
-    if (ws.status === 'needs_input' || ws.unreadCount > 0) attention++;
+    if (isWorkspaceExplicitNeedsInput(ws)) needsInput++;
+    else if (isWorkspaceAttention(ws)) doneUnseen++;
     else if (ws.status === 'working') working++;
-    else ready++;
+    else standby++;
   }
 
   const parts = [];
-  if (attention > 0) parts.push(`${attention} needs you`);
+  if (needsInput > 0) parts.push(`${needsInput} needs input`);
+  if (doneUnseen > 0) parts.push(`${doneUnseen} done`);
   if (working > 0) parts.push(`${working} working`);
-  if (ready > 0 || parts.length === 0) parts.push(`${ready} ready`);
+  if (standby > 0 || parts.length === 0) parts.push(`${standby} standby`);
   els.teamSummary.textContent = parts.join(' · ');
 
   if (appState.lastSyncAt) {
@@ -671,10 +931,10 @@ function buildAttentionCard(ws) {
   const agentKind = getAgentKind(ws);
   const summary = getWorkspaceSummaryText(ws);
   const rel = getWorkspaceTimestamp(ws);
-  const isApproval = ws.status === 'needs_input';
+  const isApproval = isWorkspaceExplicitNeedsInput(ws);
 
   const card = document.createElement('div');
-  card.className = 'attention-card';
+  card.className = 'attention-card attention-card-pulse';
 
   const top = document.createElement('div');
   top.className = 'card-top';
@@ -683,7 +943,7 @@ function buildAttentionCard(ws) {
   idWrap.className = 'card-identity';
 
   const dot = document.createElement('span');
-  dot.className = `dot ${isApproval ? 'dot-needs_input' : 'dot-ready'}`;
+  dot.className = `dot ${isApproval ? 'dot-needs_input' : 'dot-done'}`;
 
   const title = document.createElement('span');
   title.className = 'card-title';
@@ -714,6 +974,11 @@ function buildAttentionCard(ws) {
 
   const stats = getWorkspaceSurfaceStats(ws);
   const pills = [];
+  pills.push(
+    isApproval
+      ? { label: 'Needs input', tone: 'warn' }
+      : { label: 'Done', tone: 'accent' }
+  );
   if (stats.activeAgents > 0) {
     pills.push({
       label: `${stats.activeAgents} active ${stats.activeAgents === 1 ? 'agent' : 'agents'}`,
@@ -737,7 +1002,7 @@ function buildAttentionCard(ws) {
   if (ws.unreadCount > 0) {
     pills.push({
       label: `${ws.unreadCount} new update${ws.unreadCount > 1 ? 's' : ''}`,
-      tone: isApproval ? 'warn' : 'good',
+      tone: isApproval ? 'warn' : 'accent',
     });
   }
 
@@ -767,20 +1032,32 @@ function buildAttentionCard(ws) {
   });
   actions.append(openBtn);
 
-  if (ws.unreadCount > 0) {
+  if (ws.unreadCount > 0 || ws.justFinished) {
     const readBtn = document.createElement('button');
     readBtn.type = 'button';
     readBtn.className = 'btn btn-secondary';
-    readBtn.textContent = 'Mark read';
+    readBtn.textContent = ws.unreadCount > 0 ? 'Mark read' : 'Standby';
     readBtn.addEventListener('click', async (e) => {
       e.stopPropagation();
+      if (readBtn.disabled) return;
+      const wasUnread = ws.unreadCount > 0;
+      const prevLabel = readBtn.textContent;
+      readBtn.disabled = true;
+      readBtn.textContent = wasUnread ? 'Clearing…' : 'Updating…';
       try {
         await apiFetch('/api/notifications/read', {
           method: 'POST',
           body: JSON.stringify({ workspace: ws.ref }),
         });
-        showToast('Marked read');
+        const liveWs = appState.snapshot?.workspaces.find((w) => w.ref === ws.ref);
+        if (liveWs) {
+          liveWs.justFinished = false;
+          renderTeamRoster(appState.snapshot);
+        }
+        showToast(wasUnread ? 'Marked read' : 'Moved to standby');
       } catch (err) {
+        readBtn.disabled = false;
+        readBtn.textContent = prevLabel;
         showToast(err.message);
       }
     });
@@ -812,7 +1089,7 @@ function buildCompactRow(ws, isWorking) {
   left.className = 'row-left';
 
   const dot = document.createElement('span');
-  dot.className = `dot ${isWorking ? 'dot-working' : ws.status === 'ended' ? 'dot-ended' : 'dot-ok'}`;
+  dot.className = `dot ${isWorking ? 'dot-working' : ws.status === 'ended' ? 'dot-ended' : 'dot-standby'}`;
 
   const textWrap = document.createElement('div');
   textWrap.className = 'row-text';
@@ -887,6 +1164,7 @@ function getWorkspaceRenderSignature(ws, kind) {
     ws.title,
     ws.status,
     ws.unreadCount,
+    ws.justFinished ? '1' : '0',
     getAgentKind(ws),
     getWorkspaceSummaryText(ws),
     getWorkspaceTimestamp(ws),
@@ -927,6 +1205,9 @@ function reconcileList(container, items, cache, kind, builder) {
 
 function renderTeamRoster(snapshot) {
   appState.rosterDirty = false;
+  if (els.deckLoading) {
+    els.deckLoading.classList.add('hidden');
+  }
   const allWorkspaces = snapshot.workspaces || [];
   renderTeamPulse(allWorkspaces);
 
@@ -938,7 +1219,7 @@ function renderTeamRoster(snapshot) {
   const ready = [];
 
   for (const ws of filtered) {
-    if (ws.status === 'needs_input' || ws.unreadCount > 0) {
+    if (isWorkspaceAttention(ws)) {
       attention.push(ws);
     } else if (ws.status === 'working') {
       working.push(ws);
@@ -947,10 +1228,16 @@ function renderTeamRoster(snapshot) {
     }
   }
 
-  // Sort Needs You so needs_input comes first
-  attention.sort((a, b) => (b.status === 'needs_input' ? 1 : 0) - (a.status === 'needs_input' ? 1 : 0));
+  // Sort Done · Needs Input so explicit needs_input comes first, then unread, then justFinished
+  attention.sort((a, b) => {
+    const rank = (w) =>
+      isWorkspaceExplicitNeedsInput(w) ? 3 : (w.unreadCount || 0) > 0 ? 2 : w.justFinished ? 1 : 0;
+    return rank(b) - rank(a);
+  });
 
-  const hasUnread = (snapshot.notifications || []).some((n) => !n.isRead);
+  const hasUnread =
+    (snapshot.notifications || []).some((n) => !n.isRead) ||
+    allWorkspaces.some((w) => Boolean(w.justFinished));
   els.markAllReadBtn.classList.toggle('hidden', !hasUnread);
 
   // Prune stale cache entries for closed workspaces
@@ -987,6 +1274,25 @@ function flushRosterIfDirty() {
 }
 
 function openWorkspace(ws, preferredSurfaceRef) {
+  if (!isSessionLive()) {
+    const label = appState.connectionText || 'Offline';
+    const message =
+      label === 'Offline'
+        ? 'Mac is offline — reconnect cmux to open workspaces'
+        : label === 'Stale'
+          ? 'Connection is stale — waiting for Live sync'
+          : `Not connected (${label}) — wait for Live before opening`;
+    showToast(message, 'warn');
+    if (
+      !document.hidden &&
+      !appState.eventSource &&
+      els.authOverlay.classList.contains('hidden') &&
+      els.forbiddenBanner.classList.contains('hidden')
+    ) {
+      connectStream();
+    }
+    return;
+  }
   const surf =
     (preferredSurfaceRef && ws.surfaces.find((s) => s.ref === preferredSurfaceRef)) ||
     pickPrimarySurface(ws);
@@ -1080,26 +1386,185 @@ function renderCaffeinateButton(caff) {
     : 'Keep Mac awake (caffeinate)';
 }
 
-function renderSnapshot(snapshot) {
-  handleBridgeEpoch(snapshot.bridgeEpoch);
+function isIosBrowser() {
+  const ua = navigator.userAgent || '';
+  return (
+    /iPad|iPhone|iPod/.test(ua) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+  );
+}
+
+function isStandalonePwa() {
+  return (
+    window.matchMedia?.('(display-mode: standalone)')?.matches === true ||
+    navigator.standalone === true
+  );
+}
+
+function isWebPushAvailable() {
+  return (
+    'serviceWorker' in navigator &&
+    'PushManager' in window &&
+    'Notification' in window
+  );
+}
+
+function urlBase64ToUint8Array(base64String) {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = window.atob(base64);
+  const output = new Uint8Array(rawData.length);
+  for (let i = 0; i < rawData.length; i += 1) {
+    output[i] = rawData.charCodeAt(i);
+  }
+  return output;
+}
+
+function uint8ArrayToBase64Url(bytes) {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return window.btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function syncAppBadge(count) {
+  if (typeof navigator.setAppBadge !== 'function') return;
+  if (typeof Notification !== 'undefined' && Notification.permission !== 'granted') return;
+  const next = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
+  if (appState.lastSyncedBadge === next) return;
+  appState.lastSyncedBadge = next;
+  if (next > 0) {
+    navigator.setAppBadge(next).catch(() => {});
+  } else if (typeof navigator.clearAppBadge === 'function') {
+    navigator.clearAppBadge().catch(() => {});
+  } else {
+    navigator.setAppBadge(0).catch(() => {});
+  }
+}
+
+function renderPushButton() {
+  if (!els.pushToggleBtn) return;
+  const showBtn = isWebPushAvailable() || (isIosBrowser() && !isStandalonePwa());
+  appState.pushSupported = isWebPushAvailable();
+  els.pushToggleBtn.classList.toggle('hidden', !showBtn);
+  els.pushToggleBtn.classList.toggle('active', appState.pushActive);
+  els.pushToggleBtn.setAttribute('aria-pressed', String(appState.pushActive));
+  els.pushToggleBtn.title = appState.pushActive
+    ? 'Alerts & badges on — tap to turn off'
+    : 'Enable agent alerts & Home Screen badges';
+}
+
+async function getSwRegistrationWithTimeout(timeoutMs = 3500) {
+  if (!('serviceWorker' in navigator)) return null;
+  const existing = await navigator.serviceWorker.getRegistration().catch(() => null);
+  if (existing && existing.active) return existing;
+  return Promise.race([
+    navigator.serviceWorker.ready.catch(() => null),
+    new Promise((resolve) => setTimeout(() => resolve(existing || null), timeoutMs)),
+  ]);
+}
+
+async function refreshPushSubscriptionState({ syncWithServer = false } = {}) {
+  renderPushButton();
+  if (!isWebPushAvailable()) return;
+  try {
+    const reg = await getSwRegistrationWithTimeout();
+    if (!reg?.pushManager) return;
+    const sub = await reg.pushManager.getSubscription();
+    const granted = Notification.permission === 'granted';
+    appState.pushActive = Boolean(sub && granted);
+    appState.pushEndpoint = sub ? sub.endpoint : null;
+    renderPushButton();
+
+    if (sub && granted && syncWithServer && !appState.pushSyncedServer) {
+      appState.pushSyncedServer = true;
+      const cfg = await apiFetch('/api/push/config').catch(() => null);
+      if (cfg?.publicKey) {
+        const existingKeyRaw = sub.options?.applicationServerKey;
+        const existingKeyB64 = existingKeyRaw
+          ? uint8ArrayToBase64Url(new Uint8Array(existingKeyRaw))
+          : null;
+        if (existingKeyB64 && existingKeyB64 !== cfg.publicKey) {
+          // Server VAPID key rotated; quietly re-subscribe with the new key
+          await sub.unsubscribe().catch(() => {});
+          const freshSub = await reg.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey: urlBase64ToUint8Array(cfg.publicKey),
+          });
+          appState.pushEndpoint = freshSub.endpoint;
+          await apiFetch('/api/push/subscribe', {
+            method: 'POST',
+            body: JSON.stringify({ subscription: freshSub.toJSON() }),
+          }).catch(() => {});
+        } else {
+          await apiFetch('/api/push/subscribe', {
+            method: 'POST',
+            body: JSON.stringify({ subscription: sub.toJSON() }),
+          }).catch(() => {});
+        }
+      }
+      if (appState.snapshot) {
+        syncAppBadge(appState.snapshot.badgeCount ?? 0);
+      }
+    }
+  } catch {
+    // Non-fatal push capability probe error
+  }
+}
+
+function openPendingTargetIfReady(snapshot) {
+  const target = appState.pendingOpenTarget;
+  if (!target || !snapshot?.workspaces?.length || !isSessionLive()) return;
+  let ws = null;
+  if (target.workspace) {
+    ws = snapshot.workspaces.find(
+      (w) => w.ref === target.workspace || w.uuid === target.workspace
+    );
+  }
+  if (!ws && target.surface) {
+    ws = snapshot.workspaces.find((w) =>
+      w.surfaces.some((s) => s.ref === target.surface || s.uuid === target.surface)
+    );
+  }
+  if (!ws) return;
+  appState.pendingOpenTarget = null;
+  openWorkspace(ws, target.surface || undefined);
+}
+
+function renderSnapshot(snapshot, options = {}) {
+  const fromCache = options.fromCache === true;
+  if (!fromCache) {
+    handleBridgeEpoch(snapshot.bridgeEpoch);
+  }
   appState.snapshot = snapshot;
   rebuildNotificationIndex(snapshot);
-  appState.lastSyncAt = new Date().toISOString();
+  appState.lastSyncAt = fromCache ? snapshot.timestamp || null : new Date().toISOString();
 
   renderHealthBanner(snapshot);
   renderCaffeinateButton(snapshot.caffeinate);
-  if (snapshot.health?.cmuxReachable && !snapshot.staleSince) {
+  if (!fromCache && snapshot.health?.cmuxReachable && !snapshot.staleSince) {
     setConnection('ok', 'Live');
   }
+  if (!fromCache) {
+    syncAppBadge(snapshot.badgeCount ?? 0);
+  }
 
-  const changed = snapshot.revision !== appState.lastRenderedRevision;
+  const changed = fromCache || snapshot.revision !== appState.lastRenderedRevision;
   if (changed) {
-    appState.lastRenderedRevision = snapshot.revision;
+    appState.lastRenderedRevision = fromCache ? null : snapshot.revision;
     if (isDeckHidden()) {
       appState.rosterDirty = true;
     } else {
       renderTeamRoster(snapshot);
     }
+    if (!fromCache && snapshot.health?.cmuxReachable) {
+      saveCachedSnapshot(snapshot);
+    }
+  }
+
+  if (appState.pendingOpenTarget && snapshot.workspaces?.length > 0) {
+    openPendingTargetIfReady(snapshot);
   }
 
   if (appState.selectedSurface) {
@@ -1118,13 +1583,15 @@ function escapeHtml(str) {
 }
 
 const TERM_TOKEN_RULES = [
+  // Mini progress bar pairs (e.g. ━─────── or ███░░░░░)
+  { cls: 'tk-bar-pair', pattern: '[━█]+[─░]+' },
   // Long inline box-drawing runs collapsed into a sleek short hairline tick
   { cls: 'tk-inline-rule', pattern: '[─━═]{6,}' },
   // Box-drawing / TUI chrome borders
   { cls: 'tk-chrome', pattern: '[─━│┃┌┐└┘├┤┬┴┼╭╮╰╯═║╔╗╚╝╠╣╦╩╬]+' },
   // Active Braille spinners (full non-blank Braille block U+2801..U+28FF)
   { cls: 'tk-spinner', pattern: '[\\u2801-\\u28FF]' },
-  // Progress / context meter blocks (e.g. ■■■■□)
+  // Progress / context meter blocks (e.g. ■■■■□ or ▪▪▪▫)
   { cls: 'tk-meter', pattern: '[■□▪▫█▓░]{3,}' },
   // Quiet parenthetical keybind hints (e.g. (ctrl+o to expand), (esc to interrupt))
   {
@@ -1136,12 +1603,12 @@ const TERM_TOKEN_RULES = [
   {
     cls: 'tk-model-neon',
     pattern:
-      '(?<![A-Za-z0-9_])gemini[\\s-]*4(?:\\.\\d+)?[\\s-]*neon(?![A-Za-z0-9_])|(?<=[◆◇]\\s)neon(?![A-Za-z0-9_])',
+      '(?<![A-Za-z0-9_])gemini[\\s-]*4(?:\\.\\d+)?[\\s-]*neon(?![A-Za-z0-9_])|(?<=[◆◇●•]\\s)neon(?![A-Za-z0-9_])',
   },
   {
     cls: 'tk-model-carbon',
     pattern:
-      '(?<![A-Za-z0-9_])gemini[\\s-]*4(?:\\.\\d+)?[\\s-]*carbon(?![A-Za-z0-9_])|(?<=[◆◇]\\s)carbon(?![A-Za-z0-9_])',
+      '(?<![A-Za-z0-9_])gemini[\\s-]*4(?:\\.\\d+)?[\\s-]*carbon(?![A-Za-z0-9_])|(?<=[◆◇●•]\\s)carbon(?![A-Za-z0-9_])',
   },
   {
     cls: 'tk-model-gemini-flash',
@@ -1151,7 +1618,7 @@ const TERM_TOKEN_RULES = [
   {
     cls: 'tk-model-gemini',
     pattern:
-      '(?<![A-Za-z0-9_])(?:gemini(?:[\\s-]*\\d+(?:\\.\\d+)?)?[\\s-]*(?:hydrogen|ultra|pro|nano|thinking|live|preview|exp)(?:[\\s-]*(?:preview|exp|latest))?|gemini[\\s-]*\\d+(?:\\.\\d+)?|gemma[\\s-]*\\d+(?:\\.\\d+)?(?:[\\s-]*(?:it|pt|\\d+b))?|antigravity)(?![A-Za-z0-9_])|(?<=[◆◇]\\s)hydrogen(?![A-Za-z0-9_])',
+      '(?<![A-Za-z0-9_])(?:gemini(?:[\\s-]*\\d+(?:\\.\\d+)?)?[\\s-]*(?:hydrogen|ultra|pro|nano|thinking|live|preview|exp)(?:[\\s-]*(?:preview|exp|latest))?|gemini[\\s-]*\\d+(?:\\.\\d+)?|gemma[\\s-]*\\d+(?:\\.\\d+)?(?:[\\s-]*(?:it|pt|\\d+b))?|antigravity)(?![A-Za-z0-9_])|(?<=[◆◇●•]\\s)hydrogen(?![A-Za-z0-9_])',
   },
   {
     cls: 'tk-model-opus',
@@ -1297,6 +1764,11 @@ function highlightTerminalLine(line) {
     }
     if (cls === 'tk-inline-rule') {
       out += '<span class="tk-inline-rule" aria-hidden="true"></span>';
+    } else if (cls === 'tk-bar-pair') {
+      const splitAt = token.search(/[─░]/);
+      const fill = splitAt >= 0 ? token.slice(0, splitAt) : token;
+      const empty = splitAt >= 0 ? token.slice(splitAt) : '';
+      out += `<span class="tk-bar-fill">${escapeHtml(fill)}</span><span class="tk-bar-empty">${escapeHtml(empty)}</span>`;
     } else {
       out += cls ? `<span class="${cls}">${escapeHtml(token)}</span>` : escapeHtml(token);
     }
@@ -1310,11 +1782,20 @@ function highlightTerminalLine(line) {
 }
 
 const TERM_RULE_LINE_RE = /^\s*[─━═\-–—_=]{6,}\s*$/;
-const TERM_PROMPT_LINE_RE = /^(\s*)([>❯])(\s+\S.*)$/;
+const TERM_STATUSBAR_RE = /^(\s*[●◆◇•]\s+.+?)\s{6,}(\S.*)$/;
+const TERM_STATUSBAR_KEYWORD_RE = /(?:\/model|auto|plan|yolo|[■□▪▫]|%|Neon|Carbon|Hydrogen|Claude|GPT|Gemini)/i;
+const TERM_STATUSBAR_LEAD_RE = /^\s*[●◆◇•]\s+/;
+const TERM_STATUSBAR_RIGHT_CONT_RE = /(?:%|━|─{3,}|\b(?:main|master|dev|ctx|tok)\b|\s[·•]\s)/i;
+const TERM_EMPTY_PROMPT_RE = /^\s*[>❯]\s*$/;
+const TERM_SHORTCUT_HINT_LINE_RE =
+  /^\s*(?:type\s+)?\?\s+for\s+shortcuts(?:\s*(?:[·•|]\s*[^│\n]{1,40})?)?\s*$/i;
+const TERM_SHORTCUT_WITH_RIGHT_RE = /^\s*(?:type\s+)?\?\s+for\s+shortcuts\s{4,}(\S.*)$/i;
+const TERM_PROMPT_LINE_RE = /^(\s*)([>❯])(?:\s+(.*)|$)$/;
 const TERM_HOLLOW_DOT_RE = /^(\s*(?:[└├│]\s*)?)([○◯])(\s+)(.*)$/;
 const TERM_SOLID_DOT_RE = /^(\s*(?:[└├│]\s*)?)([●•⏺])(\s+)(.*)$/;
 const TERM_SPINNER_LINE_RE = /^(\s*)([\u2801-\u28FF])(\s+)(.*)$/;
 const TERM_DIAMOND_LINE_RE = /^(\s*)([◆◇])(\s+)(.*)$/;
+const TERM_DISCLOSURE_RE = /^(\s*)([▸▹▶])(\s+)(.*)$/;
 const TERM_COLLAPSED_META_RE = /^\s*(?:…|\.\.\.)\s*\d+\s+more\b/i;
 
 const BULLET_VERB_CLASSIFIERS = [
@@ -1345,6 +1826,231 @@ const BULLET_VERB_CLASSIFIERS = [
   },
 ];
 
+function collapseStatusSpaces(text) {
+  return text.trim().replace(/\s{2,}/g, ' ');
+}
+
+function stripShortcutHintSegment(text) {
+  return (text || '')
+    .replace(/(?:^|\s*[·•|]\s*)(?:type\s+)?\?\s+for\s+shortcuts\b/gi, '')
+    .replace(/^\s*[·•|]\s*|\s*[·•|]\s*$/g, '')
+    .trim();
+}
+
+function buildStatusbarInnerHtml(leftRaw, rightRaw) {
+  const leftTrimmed = collapseStatusSpaces(stripShortcutHintSegment(leftRaw || ''));
+  const rightTrimmed = collapseStatusSpaces(stripShortcutHintSegment(rightRaw || ''));
+  if (!leftTrimmed && !rightTrimmed) return '';
+  if (!leftTrimmed) {
+    return `<span class="term-sb-right">${highlightTerminalLine(rightTrimmed)}</span>`;
+  }
+  const leadDot = leftTrimmed.match(/^([●◆◇•])(\s+)(.*)$/);
+  const leftHtml = leadDot
+    ? `<span class="tk-diamond">${escapeHtml(leadDot[1])}</span>${escapeHtml(leadDot[2])}${highlightTerminalLine(leftTrimmed).slice(escapeHtml(leadDot[1]).length + escapeHtml(leadDot[2]).length)}`
+    : highlightTerminalLine(leftTrimmed);
+  if (!rightTrimmed) {
+    return `<span class="term-sb-left">${leftHtml}</span>`;
+  }
+  return `<span class="term-sb-left">${leftHtml}</span><span class="term-sb-right">${highlightTerminalLine(rightTrimmed)}</span>`;
+}
+
+function extractTerminalFooterChrome(lines) {
+  if (!Array.isArray(lines) || lines.length === 0) {
+    return { statusHtml: '', hiddenIndices: [] };
+  }
+
+  const hidden = new Set();
+  let statusHtml = '';
+  let sawShortcutHint = false;
+
+  let i = lines.length - 1;
+  while (i >= 0 && lines[i].trim() === '') i--;
+  if (i < 0) {
+    return { statusHtml: '', hiddenIndices: [] };
+  }
+  const lastNonEmpty = i;
+
+  const consumeShortcutHintLines = () => {
+    let consumed = false;
+    while (i >= 0) {
+      const line = lines[i];
+      if (TERM_SHORTCUT_HINT_LINE_RE.test(line)) {
+        hidden.add(i);
+        sawShortcutHint = true;
+        consumed = true;
+        i--;
+        while (i >= 0 && lines[i].trim() === '') {
+          hidden.add(i);
+          i--;
+        }
+        continue;
+      }
+      const splitMatch = line.match(TERM_SHORTCUT_WITH_RIGHT_RE);
+      if (splitMatch) {
+        const rightOnly = collapseStatusSpaces(splitMatch[1]);
+        if (!statusHtml && rightOnly && !TERM_SHORTCUT_HINT_LINE_RE.test(rightOnly)) {
+          statusHtml = buildStatusbarInnerHtml('', rightOnly);
+        }
+        hidden.add(i);
+        sawShortcutHint = true;
+        consumed = true;
+        i--;
+        while (i >= 0 && lines[i].trim() === '') {
+          hidden.add(i);
+          i--;
+        }
+        continue;
+      }
+      break;
+    }
+    return consumed;
+  };
+
+  // 0. Strip trailing `? for shortcuts` hint line(s) sitting at the very bottom
+  consumeShortcutHintLines();
+
+  // 1. Detect trailing CLI status bar (1 wide line OR 2 wrapped lines on narrow PTYs)
+  if (i >= 0) {
+    const tailLine = lines[i];
+    const wideMatch = tailLine.match(TERM_STATUSBAR_RE);
+    if (wideMatch && TERM_STATUSBAR_KEYWORD_RE.test(tailLine)) {
+      statusHtml = buildStatusbarInnerHtml(wideMatch[1], wideMatch[2]);
+      hidden.add(i);
+      i--;
+    } else if (
+      i >= 1 &&
+      TERM_STATUSBAR_LEAD_RE.test(lines[i - 1]) &&
+      TERM_STATUSBAR_KEYWORD_RE.test(lines[i - 1]) &&
+      tailLine.trim().length <= 96 &&
+      !TERM_RULE_LINE_RE.test(tailLine) &&
+      !TERM_PROMPT_LINE_RE.test(tailLine) &&
+      !TERM_STATUSBAR_LEAD_RE.test(tailLine) &&
+      TERM_STATUSBAR_RIGHT_CONT_RE.test(tailLine)
+    ) {
+      statusHtml = buildStatusbarInnerHtml(lines[i - 1], tailLine);
+      hidden.add(i);
+      hidden.add(i - 1);
+      i -= 2;
+    } else if (
+      TERM_STATUSBAR_LEAD_RE.test(tailLine) &&
+      /(?:\/model|[■□▪▫]{3,})/i.test(tailLine) &&
+      tailLine.trim().length <= 84
+    ) {
+      statusHtml = buildStatusbarInnerHtml(tailLine, '');
+      hidden.add(i);
+      i--;
+    }
+  }
+
+  // Track blanks (and any `? for shortcuts` line) between status bar and prompt chrome
+  const blanksAfterPrompt = [];
+  while (i >= 0 && lines[i].trim() === '') {
+    blanksAfterPrompt.push(i);
+    i--;
+  }
+  if (consumeShortcutHintLines()) {
+    for (const idx of blanksAfterPrompt) hidden.add(idx);
+    blanksAfterPrompt.length = 0;
+  }
+
+  // 2. Detect redundant empty CLI prompt box (`───` / `>` / `───`) above the status bar
+  let scan = i;
+  const bottomRules = [];
+  while (scan >= 0 && TERM_RULE_LINE_RE.test(lines[scan]) && bottomRules.length < 2) {
+    bottomRules.push(scan);
+    scan--;
+  }
+  const blanksBetweenBottomRuleAndPrompt = [];
+  while (scan >= 0 && lines[scan].trim() === '' && blanksBetweenBottomRuleAndPrompt.length < 2) {
+    blanksBetweenBottomRuleAndPrompt.push(scan);
+    scan--;
+  }
+
+  if (scan >= 0 && TERM_EMPTY_PROMPT_RE.test(lines[scan])) {
+    const promptIdx = scan;
+    scan--;
+    const blanksAbovePrompt = [];
+    while (scan >= 0 && lines[scan].trim() === '' && blanksAbovePrompt.length < 2) {
+      blanksAbovePrompt.push(scan);
+      scan--;
+    }
+    const topRules = [];
+    while (scan >= 0 && TERM_RULE_LINE_RE.test(lines[scan]) && topRules.length < 2) {
+      topRules.push(scan);
+      scan--;
+    }
+
+    // Only collapse empty prompt when flanked by CLI rules or paired with detected footer chrome
+    // so plain shell prompts (`zsh` / `bash`) stay visible.
+    if (statusHtml || sawShortcutHint || bottomRules.length > 0 || topRules.length > 0) {
+      for (const idx of blanksAfterPrompt) hidden.add(idx);
+      for (const idx of bottomRules) hidden.add(idx);
+      for (const idx of blanksBetweenBottomRuleAndPrompt) hidden.add(idx);
+      hidden.add(promptIdx);
+      for (const idx of blanksAbovePrompt) hidden.add(idx);
+      for (const idx of topRules) hidden.add(idx);
+      // Trim any shortcut hint or blank line directly above the hidden prompt block
+      while (scan >= 0 && (lines[scan].trim() === '' || TERM_SHORTCUT_HINT_LINE_RE.test(lines[scan]))) {
+        hidden.add(scan);
+        scan--;
+      }
+    }
+  } else if (statusHtml || sawShortcutHint) {
+    for (const idx of blanksAfterPrompt) hidden.add(idx);
+  }
+
+  // Hide trailing blank lines below the extracted chrome so no ghost gap sits above the composer
+  if (hidden.size > 0) {
+    for (let k = lastNonEmpty + 1; k < lines.length; k++) {
+      hidden.add(k);
+    }
+  }
+
+  return { statusHtml, hiddenIndices: Array.from(hidden) };
+}
+
+function clearDockedTerminalStatusbar() {
+  for (const node of appState.dockedHiddenNodes) {
+    node.classList?.remove('term-line-docked-hidden');
+  }
+  appState.dockedHiddenNodes = [];
+  appState.lastDockedStatusHtml = '';
+  if (els.terminalStatusbarDock) {
+    els.terminalStatusbarDock.innerHTML = '';
+    els.terminalStatusbarDock.classList.add('hidden');
+  }
+}
+
+function syncTerminalFooterChrome() {
+  for (const node of appState.dockedHiddenNodes) {
+    node.classList?.remove('term-line-docked-hidden');
+  }
+  appState.dockedHiddenNodes = [];
+
+  if (appState.terminalShowingPlaceholder || appState.terminalLines.length === 0) {
+    clearDockedTerminalStatusbar();
+    return;
+  }
+
+  const { statusHtml, hiddenIndices } = extractTerminalFooterChrome(appState.terminalLines);
+  const childNodes = els.terminalOutput.childNodes;
+  for (let k = 0; k < hiddenIndices.length; k++) {
+    const node = childNodes[hiddenIndices[k]];
+    if (node && node.classList) {
+      node.classList.add('term-line-docked-hidden');
+      appState.dockedHiddenNodes.push(node);
+    }
+  }
+
+  if (els.terminalStatusbarDock) {
+    if (statusHtml !== appState.lastDockedStatusHtml) {
+      appState.lastDockedStatusHtml = statusHtml;
+      els.terminalStatusbarDock.innerHTML = statusHtml;
+    }
+    els.terminalStatusbarDock.classList.toggle('hidden', !statusHtml);
+  }
+}
+
 function renderSemanticTerminalLine(line) {
   // 1. Pure horizontal divider lines (collapse wrapped 120-col ASCII/box rules into one sleek hairline)
   if (TERM_RULE_LINE_RE.test(line)) {
@@ -1354,13 +2060,36 @@ function renderSemanticTerminalLine(line) {
     };
   }
 
-  // 2. User prompt lines (`> ...` or `❯ ...`)
+  // 1b. Wide-padded CLI footer status bar (e.g. `● Neon ▪▪▪▫ auto /model    ...    main · ━─── 17%`)
+  const sbMatch = line.match(TERM_STATUSBAR_RE);
+  if (sbMatch) {
+    const [, leftRaw, rightRaw] = sbMatch;
+    if (TERM_STATUSBAR_KEYWORD_RE.test(line)) {
+      return {
+        lineClass: 'term-line-statusbar',
+        html: buildStatusbarInnerHtml(leftRaw, rightRaw),
+      };
+    }
+  }
+
+  // 2. User prompt lines (`> ...`, `❯ ...`, or standalone `>`)
   const promptMatch = line.match(TERM_PROMPT_LINE_RE);
   if (promptMatch) {
     const [, indent, caret, rest] = promptMatch;
+    const restHtml = rest !== undefined ? ` ${highlightTerminalLine(rest)}` : '';
     return {
       lineClass: 'term-line-prompt',
-      html: `${escapeHtml(indent)}<span class="tk-prompt-caret">${escapeHtml(caret)}</span>${highlightTerminalLine(rest)}`,
+      html: `${escapeHtml(indent)}<span class="tk-prompt-caret">${escapeHtml(caret)}</span>${restHtml}`,
+    };
+  }
+
+  // 2b. Attachment / disclosure lines (`  ▸ 📎 1 image(s) ...`)
+  const discMatch = line.match(TERM_DISCLOSURE_RE);
+  if (discMatch) {
+    const [, indent, tri, space, body] = discMatch;
+    return {
+      lineClass: 'term-line-meta',
+      html: `${escapeHtml(indent)}<span class="tk-disclosure">${escapeHtml(tri)}</span>${escapeHtml(space)}${highlightTerminalLine(body)}`,
     };
   }
 
@@ -1444,7 +2173,8 @@ function renderSemanticTerminalLine(line) {
   return { lineClass: '', html: highlightTerminalLine(line) };
 }
 
-function renderSingleTerminalLine(line, inDiffHunk) {
+function renderSingleTerminalLine(rawLine, inDiffHunk) {
+  const line = rawLine.trimEnd();
   const key = `${inDiffHunk ? '1' : '0'}\0${line}`;
   const cached = highlightLineCache.get(key);
   if (cached) return cached;
@@ -1504,6 +2234,10 @@ function stopTerminalLoading() {
     clearInterval(appState.loadingSpinnerTimer);
     appState.loadingSpinnerTimer = null;
   }
+  if (appState.screenLoadRetryTimer !== null) {
+    clearTimeout(appState.screenLoadRetryTimer);
+    appState.screenLoadRetryTimer = null;
+  }
 }
 
 function showTerminalLoading(contextLabel) {
@@ -1562,6 +2296,31 @@ function showTerminalLoading(contextLabel) {
       msg.classList.remove('is-swapping');
     }, 160);
   }, 1550);
+
+  // Safety retry if initial SSE screen push was dropped or delayed
+  const targetGen = appState.selectionGen;
+  const targetSurface = appState.selectedSurface;
+  appState.screenLoadRetryTimer = setTimeout(() => {
+    appState.screenLoadRetryTimer = null;
+    if (
+      document.hidden ||
+      !appState.terminalShowingPlaceholder ||
+      appState.screenConfirmedFor ||
+      appState.selectionGen !== targetGen ||
+      appState.selectedSurface !== targetSurface
+    ) {
+      return;
+    }
+    if (
+      appState.eventSource &&
+      appState.eventSource.readyState === EventSource.OPEN &&
+      appState.sseClientId
+    ) {
+      void syncStreamSelection();
+    } else {
+      void fetchScreenOnce();
+    }
+  }, 3200);
 }
 
 function cacheSurfaceLines(surfaceKey, lines) {
@@ -1575,7 +2334,230 @@ function cacheSurfaceLines(surfaceKey, lines) {
   surfaceScreenCache.set(surfaceKey, lines.slice());
 }
 
+const WAVE_NEIGHBORS = {
+  a: 'eoau', b: 'hdkl', c: 'oeas', d: 'btlh', e: 'aoiu',
+  f: 'tlir', g: 'qpyj', h: 'bknl', i: 'letr', j: 'iygl',
+  k: 'hbtd', l: 'tifd', m: 'nwru', n: 'mruv', o: 'eacu',
+  p: 'qgbh', q: 'pgob', r: 'nsvt', s: 'crea', t: 'fldr',
+  u: 'nvoe', v: 'uwrn', w: 'mvun', x: 'scvr', y: 'vuig', z: 'scer',
+};
+const WAVE_ZH_POOL =
+  '思辨理知观象道言义实真明度界律势合流变静动心意物形序法境微深远近自然生机本源脉络清晰温和长久';
+
+function waveNeighborGlyph(ch, seed) {
+  const lower = ch.toLowerCase();
+  const pool = WAVE_NEIGHBORS[lower];
+  if (pool) {
+    const pick = pool[((0x9e3779b1 * seed) >>> 0) % pool.length];
+    return ch !== lower ? pick.toUpperCase() : pick;
+  }
+  if (/^[0-9]$/.test(ch)) {
+    const n = ch.charCodeAt(0) - 48;
+    const offsets = [-2, -1, 1, 2];
+    const delta = offsets[((0x9e3779b1 * seed) >>> 0) % offsets.length];
+    return String((n + delta + 10) % 10);
+  }
+  if (/^[\u4e00-\u9fff]$/.test(ch)) {
+    const base = (7 * ch.charCodeAt(0)) % WAVE_ZH_POOL.length;
+    const shift = ((0x9e3779b1 * seed) >>> 0) % 4;
+    const pick = WAVE_ZH_POOL[(base + shift) % WAVE_ZH_POOL.length];
+    return pick === ch ? WAVE_ZH_POOL[(base + shift + 1) % WAVE_ZH_POOL.length] : pick;
+  }
+  return ch;
+}
+
+function isChurnOnlyLineUpdate(oldRaw, newRaw, lineClass) {
+  if (lineClass && lineClass.includes('term-line-statusbar')) return true;
+  if (typeof oldRaw !== 'string') return false;
+  const stripDynamic = (s) =>
+    s
+      .trimEnd()
+      .replace(/[\u2801-\u28FF]/g, '')
+      .replace(/\b(?:\d+(?:\.\d+)?(?:ms|[smhd]))+\b/gi, '')
+      .replace(/\b\d+(?:\.\d+)?%?/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  const a = stripDynamic(oldRaw);
+  const b = stripDynamic(newRaw);
+  return a.length > 0 && a === b;
+}
+
+function renderWaveLineHtml(chars, prefixLen, localP, tick) {
+  const total = chars.length;
+  const animCount = Math.max(1, total - prefixLen);
+  const visEnd = Math.min(total, prefixLen + Math.max(1, Math.round(animCount * localP)));
+  const waveBand = Math.max(4, Math.min(12, Math.ceil(animCount * 0.28)));
+  const settledEnd = Math.max(prefixLen, visEnd - waveBand);
+
+  let html = '';
+  if (settledEnd > 0) {
+    html += escapeHtml(chars.slice(0, settledEnd).join(''));
+  }
+
+  let runText = '';
+  let runPSum = 0;
+  let runCount = 0;
+  const flushRun = () => {
+    if (!runText) return;
+    const avgP = runCount > 0 ? runPSum / runCount : 1;
+    const inv = 1 - avgP;
+    const yPct = Math.round(52 * inv);
+    const op = (0.3 + 0.7 * avgP).toFixed(2);
+    html += `<span class="term-wave-clip"><span class="term-wave-rise" style="transform:translate3d(0,${yPct}%,0);opacity:${op}">${escapeHtml(runText)}</span></span>`;
+    runText = '';
+    runPSum = 0;
+    runCount = 0;
+  };
+
+  for (let k = settledEnd; k < visEnd; k++) {
+    const ch = chars[k];
+    if (/^\s+$/.test(ch)) {
+      flushRun();
+      html += escapeHtml(ch);
+      continue;
+    }
+    const charP = Math.max(0, Math.min(1, (visEnd - k) / waveBand));
+    const displayCh = charP >= 0.62 ? ch : waveNeighborGlyph(ch, 13 * k + 5 * tick);
+    runText += displayCh;
+    runPSum += charP;
+    runCount += 1;
+    // Split every 2 chars in the active front so the rise wave curves smoothly across the tip
+    if (runCount >= 2) flushRun();
+  }
+  flushRun();
+  return html;
+}
+
+function flushTerminalWave() {
+  if (appState.terminalWaveRafId !== null) {
+    cancelAnimationFrame(appState.terminalWaveRafId);
+    appState.terminalWaveRafId = null;
+  }
+  const entries = appState.terminalWaveEntries;
+  appState.terminalWaveEntries = null;
+  if (!entries) return;
+  for (const entry of entries) {
+    entry.node.classList.remove('is-wave-unreached');
+    if (!entry.settled) {
+      entry.node.innerHTML = entry.finalHtml;
+      entry.settled = true;
+    }
+  }
+}
+
+function startTerminalWaveReveal(entries) {
+  if (!entries || entries.length === 0) return;
+  if (
+    document.hidden ||
+    (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+  ) {
+    return;
+  }
+
+  flushTerminalWave();
+
+  // Cap large bursts: smoothly glide older lines and run full wave on the bottom 16 visible lines
+  let activeEntries = entries;
+  if (entries.length > 20) {
+    const splitAt = entries.length - 16;
+    for (let i = 0; i < splitAt; i++) {
+      entries[i].node.classList.add('is-wave-glide');
+    }
+    activeEntries = entries.slice(splitAt);
+  }
+
+  let cursor = 0;
+  let totalAnimChars = 0;
+  for (let i = 0; i < activeEntries.length; i++) {
+    const entry = activeEntries[i];
+    const animLen = entry.isStructural
+      ? 6
+      : Math.max(4, entry.chars.length - entry.prefixLen);
+    // Overlap adjacent lines slightly so multi-line blocks flow as one connected wave
+    const overlap = i === 0 ? 0 : Math.min(10, Math.floor(animLen * 0.35));
+    const spanStart = Math.max(0, cursor - overlap);
+    const spanEnd = spanStart + animLen;
+    entry.spanStart = spanStart;
+    entry.spanEnd = spanEnd;
+    entry.settled = false;
+    entry.lastKey = '';
+    cursor = spanEnd + 3;
+    totalAnimChars += animLen;
+
+    if (entry.prefixLen === 0) {
+      entry.node.classList.add('is-wave-unreached');
+      entry.node.textContent = '';
+    } else {
+      entry.node.textContent = entry.chars.slice(0, entry.prefixLen).join('');
+    }
+  }
+
+  const totalSpan = Math.max(1, cursor);
+  const durationMs = Math.min(
+    780,
+    Math.max(240, 210 + totalAnimChars * 1.1 + activeEntries.length * 22)
+  );
+  const startedAt = performance.now();
+  appState.terminalWaveEntries = activeEntries;
+
+  const step = (now) => {
+    if (appState.terminalWaveEntries !== activeEntries) return;
+    const elapsed = now - startedAt;
+    const t = Math.min(1, elapsed / durationMs);
+    if (t >= 1) {
+      flushTerminalWave();
+      if (appState.pinnedBottom) {
+        els.terminalScroll.scrollTop = els.terminalScroll.scrollHeight;
+      }
+      return;
+    }
+
+    const eased = 1 - Math.pow(1 - t, 2.1);
+    const head = eased * totalSpan;
+    const tick = Math.floor(elapsed / 44);
+    let mutated = false;
+
+    for (const entry of activeEntries) {
+      if (entry.settled) continue;
+      if (head <= entry.spanStart) continue;
+
+      entry.node.classList.remove('is-wave-unreached');
+      if (entry.isStructural) {
+        entry.node.innerHTML = entry.finalHtml;
+        entry.node.classList.add('is-wave-glide');
+        entry.settled = true;
+        mutated = true;
+        continue;
+      }
+
+      if (head >= entry.spanEnd) {
+        entry.node.innerHTML = entry.finalHtml;
+        entry.settled = true;
+        mutated = true;
+        continue;
+      }
+
+      const localP = (head - entry.spanStart) / Math.max(1, entry.spanEnd - entry.spanStart);
+      const frameKey = `${Math.floor(localP * 32)}:${tick}`;
+      if (frameKey !== entry.lastKey) {
+        entry.lastKey = frameKey;
+        entry.node.innerHTML = renderWaveLineHtml(entry.chars, entry.prefixLen, localP, tick);
+        mutated = true;
+      }
+    }
+
+    if (mutated && appState.pinnedBottom) {
+      els.terminalScroll.scrollTop = els.terminalScroll.scrollHeight;
+    }
+
+    appState.terminalWaveRafId = requestAnimationFrame(step);
+  };
+
+  appState.terminalWaveRafId = requestAnimationFrame(step);
+}
+
 function resetTerminalDom(placeholderText) {
+  flushTerminalWave();
   stopTerminalLoading();
   if (appState.terminalRafId !== null) {
     cancelAnimationFrame(appState.terminalRafId);
@@ -1588,10 +2570,12 @@ function resetTerminalDom(placeholderText) {
   appState.pendingTerminalDirty = false;
   appState.pendingTerminalFullSync = false;
   appState.terminalShowingPlaceholder = true;
+  clearDockedTerminalStatusbar();
   els.terminalOutput.textContent = placeholderText;
 }
 
-function applyDomSpliceOp(op) {
+function applyDomSpliceOp(op, replacedOldLines = [], allowWave = false) {
+  flushTerminalWave();
   if (appState.terminalShowingPlaceholder) {
     stopTerminalLoading();
     els.terminalOutput.textContent = '';
@@ -1624,11 +2608,58 @@ function applyDomSpliceOp(op) {
 
   const newMeta = new Array(insertLines.length);
   const frag = document.createDocumentFragment();
+  const waveCandidates = [];
+
   for (let i = 0; i < insertLines.length; i++) {
-    const rendered = renderSingleTerminalLine(insertLines[i], inDiff);
+    const rawLine = insertLines[i];
+    const rendered = renderSingleTerminalLine(rawLine, inDiff);
     newMeta[i] = { inDiffIn: inDiff, inDiffOut: rendered.nextInDiff };
     inDiff = rendered.nextInDiff;
-    frag.append(createTerminalLineNode(rendered));
+    const node = createTerminalLineNode(rendered);
+    frag.append(node);
+
+    if (allowWave) {
+      const oldLine = i < replacedOldLines.length ? replacedOldLines[i] : undefined;
+      const trimmedNew = rawLine.trimEnd();
+      const trimmedOld = typeof oldLine === 'string' ? oldLine.trimEnd() : undefined;
+      const isStructural =
+        trimmedNew.length === 0 ||
+        rendered.lineClass.includes('term-line-rule') ||
+        rendered.lineClass.includes('term-line-statusbar');
+
+      if (trimmedOld !== undefined && isChurnOnlyLineUpdate(trimmedOld, trimmedNew, rendered.lineClass)) {
+        continue;
+      }
+
+      if (trimmedOld === undefined) {
+        // Brand-new appended/inserted line
+        waveCandidates.push({
+          node,
+          finalHtml: rendered.html,
+          chars: Array.from(trimmedNew),
+          prefixLen: 0,
+          isStructural,
+        });
+      } else if (!isStructural && trimmedNew.startsWith(trimmedOld) && trimmedNew.length - trimmedOld.length >= 4) {
+        // Existing line grew in place: stream only the newly arrived suffix
+        waveCandidates.push({
+          node,
+          finalHtml: rendered.html,
+          chars: Array.from(trimmedNew),
+          prefixLen: Array.from(trimmedOld).length,
+          isStructural: false,
+        });
+      } else if (!isStructural && trimmedNew.length > 0 && trimmedNew !== trimmedOld) {
+        // Substantively replaced line (not spinner/timer churn)
+        waveCandidates.push({
+          node,
+          finalHtml: rendered.html,
+          chars: Array.from(trimmedNew),
+          prefixLen: 0,
+          isStructural: false,
+        });
+      }
+    }
   }
 
   const anchor = els.terminalOutput.childNodes[start] || null;
@@ -1651,15 +2682,21 @@ function applyDomSpliceOp(op) {
     }
     idx++;
   }
+
+  if (allowWave && waveCandidates.length > 0) {
+    startTerminalWaveReveal(waveCandidates);
+  }
 }
 
 function rebuildAllTerminalDom() {
+  flushTerminalWave();
   stopTerminalLoading();
   const lines = appState.terminalLines;
   if (lines.length === 0 || (lines.length === 1 && lines[0] === '')) {
     appState.terminalShowingPlaceholder = true;
     appState.terminalLineMeta = [];
     appState.renderedTerminalLines = [];
+    clearDockedTerminalStatusbar();
     els.terminalOutput.textContent = '(empty terminal)';
     return;
   }
@@ -1677,6 +2714,7 @@ function rebuildAllTerminalDom() {
   appState.terminalLineMeta = meta;
   appState.renderedTerminalLines = lines.slice();
   els.terminalOutput.replaceChildren(frag);
+  syncTerminalFooterChrome();
 }
 
 function computeLocalLinePatch(prevLines, nextLines) {
@@ -1750,7 +2788,11 @@ function scheduleTerminalCommit() {
         if (!patch) {
           rebuildAllTerminalDom();
         } else if (!patch.noop) {
-          applyDomSpliceOp(patch);
+          const replacedOldLines = prevLines.slice(
+            patch.dropHead + patch.start,
+            patch.dropHead + patch.start + patch.deleteCount
+          );
+          applyDomSpliceOp(patch, replacedOldLines, wasPinned);
           if (
             !appState.terminalShowingPlaceholder &&
             els.terminalOutput.childNodes.length !== nextLines.length
@@ -1758,6 +2800,7 @@ function scheduleTerminalCommit() {
             rebuildAllTerminalDom();
           } else {
             appState.renderedTerminalLines = nextLines.slice();
+            syncTerminalFooterChrome();
           }
         }
       }
@@ -1783,6 +2826,7 @@ function renderScreen(screen) {
 
   const confirmKey = getCanonicalSurfaceKey(screen.surfaceRef, appState.selectedWorkspace);
   const wasConfirmed = Boolean(confirmKey) && appState.screenConfirmedFor === confirmKey;
+  appState.consecutiveScreenErrors = 0;
   appState.screenConfirmedFor = confirmKey;
   appState.screenFetchedAt = screen.fetchedAt || new Date().toISOString();
 
@@ -1873,6 +2917,7 @@ function renderScreenDelta(delta) {
   }
 
   appState.lastScreenRev = delta.rev;
+  appState.consecutiveScreenErrors = 0;
   appState.screenFetchedAt = delta.fetchedAt || new Date().toISOString();
   const confirmKey = getCanonicalSurfaceKey(delta.surfaceRef, appState.selectedWorkspace);
   appState.screenConfirmedFor = confirmKey;
@@ -2008,6 +3053,15 @@ function connectStream() {
       const payload = JSON.parse(ev.data);
       appState.sseClientId = payload.clientId || null;
       handleBridgeEpoch(payload.bridgeEpoch);
+      if (typeof payload.authRequired === 'boolean') {
+        appState.authRequired = payload.authRequired;
+        els.logoutBtn.classList.toggle('hidden', !appState.authRequired);
+      }
+      if (payload.caffeinate) {
+        renderCaffeinateButton(payload.caffeinate);
+      }
+      void refreshPushSubscriptionState({ syncWithServer: true });
+      els.authOverlay.classList.add('hidden');
       if (
         typeof payload.selectionGen === 'number' &&
         payload.selectionGen !== appState.selectionGen
@@ -2054,9 +3108,23 @@ function connectStream() {
         payload.surfaceRef === appState.selectedSurface &&
         (payload.selectionGen === undefined || payload.selectionGen === appState.selectionGen)
       ) {
-        appState.screenConfirmedFor = null;
-        showToast(`Read error: ${payload.error}`);
-        syncControlLockState();
+        appState.consecutiveScreenErrors += 1;
+        const errText = payload.error || 'Terminal read failed';
+        const isTransientRateLimit = /rate[\s_-]?limit/i.test(errText);
+        if (appState.terminalShowingPlaceholder) {
+          appState.screenConfirmedFor = null;
+          const subEl = els.terminalOutput.querySelector('.term-loading-sub');
+          if (subEl) {
+            subEl.textContent = isTransientRateLimit
+              ? 'Waiting for cmux rate limit… retrying'
+              : `Retrying… (${errText})`;
+          }
+          syncControlLockState();
+        } else if (!isTransientRateLimit || appState.consecutiveScreenErrors >= 3) {
+          appState.screenConfirmedFor = null;
+          showToast(`Read error: ${errText}`);
+          syncControlLockState();
+        }
       }
     } catch {
       // ignore
@@ -2101,8 +3169,10 @@ async function fetchScreenOnce() {
 }
 
 function openSurface(workspaceRef, surfaceRef) {
+  flushTerminalWave();
   saveCurrentDraft();
   appState.selectionGen++;
+  appState.consecutiveScreenErrors = 0;
   appState.selectedWorkspace = workspaceRef;
   appState.selectedSurface = surfaceRef;
   appState.screenConfirmedFor = null;
@@ -2132,6 +3202,7 @@ function openSurface(workspaceRef, surfaceRef) {
     const ws = getSelectedWorkspaceObj();
     const surf = getSelectedSurfaceObj();
     const label = [ws?.title, surf?.title].filter(Boolean).join(' · ');
+    clearDockedTerminalStatusbar();
     showTerminalLoading(label);
   }
   restoreDraftForSelectedSurface();
@@ -2145,8 +3216,12 @@ function openSurface(workspaceRef, surfaceRef) {
   }
   // If EventSource is currently CONNECTING, the `ready` event will see the new selectionGen and call syncStreamSelection().
 
-  // Clear unread notifications for this workspace when opening
+  // Clear unread notifications / unseen-done highlight for this workspace when opening
   const ws = getSelectedWorkspaceObj();
+  if (ws && ws.justFinished) {
+    ws.justFinished = false;
+    appState.rosterDirty = true;
+  }
   if (ws && ws.unreadCount > 0) {
     void apiFetch('/api/notifications/read', {
       method: 'POST',
@@ -2163,7 +3238,9 @@ function dismissKeyboard() {
 }
 
 function closeSurfaceView() {
+  flushTerminalWave();
   stopTerminalLoading();
+  appState.consecutiveScreenErrors = 0;
   saveCurrentDraft();
   dismissKeyboard();
   appState.selectionGen++;
@@ -2172,9 +3249,11 @@ function closeSurfaceView() {
   appState.screenConfirmedFor = null;
   appState.lastScreenRev = 0;
   appState.lastSurfaceStripSig = '';
+  clearDockedTerminalStatusbar();
 
   els.surfaceView.classList.add('hidden');
   els.deckView.classList.remove('hidden');
+  syncControlLockState();
 
   flushRosterIfDirty();
 
@@ -2333,12 +3412,14 @@ function setupEdgeSwipeBack() {
 
 async function sendTextDirect(text, options = {}) {
   if (!isControlReady()) {
-    showToast('Wait for session sync before sending');
+    const lock = getControlLockInfo();
+    showToast(lock.toastText || 'Wait for session sync before sending', lock.tone === 'error' || lock.tone === 'warn' ? 'warn' : 'info');
     return false;
   }
   if (!text) return false;
 
   appState.sendingPrompt = true;
+  appState.sendingAction = 'text';
   syncControlLockState();
   try {
     await apiFetch('/api/send', {
@@ -2359,16 +3440,19 @@ async function sendTextDirect(text, options = {}) {
     return false;
   } finally {
     appState.sendingPrompt = false;
+    appState.sendingAction = null;
     syncControlLockState();
   }
 }
 
 async function sendKey(key, force = true) {
   if (!isControlReady()) {
-    showToast('Wait for session sync before sending');
+    const lock = getControlLockInfo();
+    showToast(lock.toastText || 'Wait for session sync before sending', lock.tone === 'error' || lock.tone === 'warn' ? 'warn' : 'info');
     return;
   }
   appState.sendingPrompt = true;
+  appState.sendingAction = `key:${key}`;
   syncControlLockState();
   try {
     await apiFetch('/api/key', {
@@ -2385,6 +3469,7 @@ async function sendKey(key, force = true) {
     showToast(err.message);
   } finally {
     appState.sendingPrompt = false;
+    appState.sendingAction = null;
     syncControlLockState();
   }
 }
@@ -2399,15 +3484,32 @@ function autoResizeTextarea() {
       els.promptInput.style.height = '';
       return;
     }
-    els.promptInput.style.height = '30px';
-    els.promptInput.style.height = `${Math.max(30, Math.min(els.promptInput.scrollHeight, 112))}px`;
+    els.promptInput.style.height = '26px';
+    els.promptInput.style.height = `${Math.max(26, Math.min(els.promptInput.scrollHeight, 104))}px`;
   });
 }
 
 async function bootstrap() {
-  // Handle one-scan QR pairing (?pair=...) immediately and scrub URL history
+  renderPushButton();
+
+  // Handle one-scan QR pairing (?pair=...) and notification deep-links (?workspace=...&surface=...)
   const params = new URLSearchParams(window.location.search);
   const pairCode = params.get('pair');
+  const deepWorkspace = params.get('workspace');
+  const deepSurface = params.get('surface');
+  if (deepWorkspace || deepSurface) {
+    appState.pendingOpenTarget = {
+      workspace: deepWorkspace || null,
+      surface: deepSurface || null,
+    };
+    if (!pairCode) {
+      try {
+        window.history.replaceState(null, '', window.location.pathname);
+      } catch {
+        // ignore
+      }
+    }
+  }
   if (pairCode) {
     try {
       window.history.replaceState(null, '', window.location.pathname);
@@ -2437,37 +3539,122 @@ async function bootstrap() {
     }
   }
 
-  try {
-    const res = await fetch('/api/health', { credentials: 'same-origin' });
-    const data = await res.json().catch(() => ({}));
-    handleBridgeEpoch(data.bridgeEpoch);
-    appState.authRequired = Boolean(data.authRequired);
-    els.logoutBtn.classList.toggle('hidden', !appState.authRequired);
-    if (data.caffeinate) renderCaffeinateButton(data.caffeinate);
+  // Paint cached team roster immediately on warm reopen while live SSE connects in parallel
+  const cachedSnap = loadCachedSnapshot();
+  if (cachedSnap) {
+    renderSnapshot(cachedSnap, { fromCache: true });
+    setConnection('idle', 'Syncing');
+  }
 
-    if (res.status === 403 || data.authCode === 'forbidden_user') {
-      showForbidden(data.error);
-      return;
-    }
-    if (data.authRequired && !data.authenticated) {
-      showAuthPrompt('');
-      return;
-    }
-    els.authOverlay.classList.add('hidden');
-    if (!document.hidden) {
-      connectStream();
-    }
-  } catch {
-    setConnection('error', 'Offline');
-    setTimeout(bootstrap, 2500);
+  if (!document.hidden) {
+    connectStream();
   }
 }
 
 /* Event Bindings */
+els.pushToggleBtn.addEventListener('click', async () => {
+  if (appState.pushBusy) return;
+  if (!isWebPushAvailable()) {
+    showToast(
+      isIosBrowser() && !isStandalonePwa()
+        ? 'Add Relay to Home Screen first for iOS alerts & badges'
+        : 'Push alerts are not supported in this browser'
+    );
+    return;
+  }
+
+  appState.pushBusy = true;
+  els.pushToggleBtn.disabled = true;
+  els.pushToggleBtn.classList.add('is-loading');
+  els.pushToggleBtn.setAttribute('aria-busy', 'true');
+
+  try {
+    if (appState.pushActive) {
+      const reg = await getSwRegistrationWithTimeout();
+      const existing = await reg?.pushManager?.getSubscription();
+      const endpoint = existing?.endpoint || appState.pushEndpoint;
+      if (existing) {
+        await existing.unsubscribe().catch(() => {});
+      }
+      if (endpoint) {
+        await apiFetch('/api/push/unsubscribe', {
+          method: 'POST',
+          body: JSON.stringify({ endpoint }),
+        }).catch(() => {});
+      }
+      appState.pushActive = false;
+      appState.pushEndpoint = null;
+      appState.lastSyncedBadge = 0;
+      navigator.clearAppBadge?.().catch(() => {});
+      renderPushButton();
+      showToast('Alerts & badges off');
+      return;
+    }
+
+    // Request permission directly inside the click gesture (required by iOS Safari)
+    const perm =
+      Notification.permission === 'granted'
+        ? 'granted'
+        : await Notification.requestPermission();
+    if (perm !== 'granted') {
+      showToast('Notifications blocked — enable in Settings → Relay');
+      return;
+    }
+
+    const cfg = await apiFetch('/api/push/config');
+    if (!cfg?.publicKey) {
+      throw new Error('Bridge did not return a push key');
+    }
+    const reg = await getSwRegistrationWithTimeout();
+    if (!reg?.pushManager) {
+      throw new Error('Service Worker not ready — reopen Relay and try again');
+    }
+
+    let sub = await reg.pushManager.getSubscription();
+    if (sub) {
+      const existingKeyRaw = sub.options?.applicationServerKey;
+      const existingKeyB64 = existingKeyRaw
+        ? uint8ArrayToBase64Url(new Uint8Array(existingKeyRaw))
+        : null;
+      if (existingKeyB64 && existingKeyB64 !== cfg.publicKey) {
+        await sub.unsubscribe().catch(() => {});
+        sub = null;
+      }
+    }
+    if (!sub) {
+      sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(cfg.publicKey),
+      });
+    }
+
+    await apiFetch('/api/push/subscribe', {
+      method: 'POST',
+      body: JSON.stringify({ subscription: sub.toJSON() }),
+    });
+    appState.pushActive = true;
+    appState.pushEndpoint = sub.endpoint;
+    appState.pushSyncedServer = true;
+    appState.lastSyncedBadge = null;
+    renderPushButton();
+    syncAppBadge(appState.snapshot?.badgeCount ?? 0);
+    showToast('Alerts & badges on');
+  } catch (err) {
+    showToast(err?.message || 'Could not update alerts');
+  } finally {
+    appState.pushBusy = false;
+    els.pushToggleBtn.disabled = false;
+    els.pushToggleBtn.classList.remove('is-loading');
+    els.pushToggleBtn.removeAttribute('aria-busy');
+  }
+});
+
 els.awakeToggleBtn.addEventListener('click', async () => {
   if (appState.caffeinateBusy) return;
   appState.caffeinateBusy = true;
   els.awakeToggleBtn.disabled = true;
+  els.awakeToggleBtn.classList.add('is-loading');
+  els.awakeToggleBtn.setAttribute('aria-busy', 'true');
   try {
     const next = !appState.caffeinateActive;
     const res = await apiFetch('/api/caffeinate', {
@@ -2475,12 +3662,14 @@ els.awakeToggleBtn.addEventListener('click', async () => {
       body: JSON.stringify({ enabled: next }),
     });
     renderCaffeinateButton(res);
-    showToast(res.active ? 'Mac staying awake (caffeinate on)' : 'Mac sleep allowed (caffeinate off)');
+    showToast(res.active ? 'Caffeinate on' : 'Caffeinate off');
   } catch (err) {
     showToast(err.message);
   } finally {
     appState.caffeinateBusy = false;
     els.awakeToggleBtn.disabled = false;
+    els.awakeToggleBtn.classList.remove('is-loading');
+    els.awakeToggleBtn.removeAttribute('aria-busy');
   }
 });
 
@@ -2495,47 +3684,87 @@ els.teamSearch.addEventListener('input', () => {
   }
 });
 
-$('refresh-btn').addEventListener('click', async () => {
+els.refreshBtn.addEventListener('click', async () => {
+  if (appState.refreshBusy) return;
+  appState.refreshBusy = true;
+  els.refreshBtn.disabled = true;
+  els.refreshBtn.classList.add('is-spinning');
+  els.refreshBtn.setAttribute('aria-busy', 'true');
   try {
     const state = await apiFetch('/api/state');
     appState.lastRenderedRevision = null;
     renderSnapshot(state);
     showToast('Synced');
   } catch (err) {
-    showToast(err.message);
+    showToast(err.message, 'warn');
+  } finally {
+    appState.refreshBusy = false;
+    els.refreshBtn.disabled = false;
+    els.refreshBtn.classList.remove('is-spinning');
+    els.refreshBtn.removeAttribute('aria-busy');
   }
 });
 
-$('mark-all-read-btn').addEventListener('click', async () => {
+els.markAllReadBtn.addEventListener('click', async () => {
+  if (appState.markAllBusy) return;
+  appState.markAllBusy = true;
+  const prevLabel = els.markAllReadBtn.textContent;
+  els.markAllReadBtn.disabled = true;
+  els.markAllReadBtn.textContent = 'Clearing…';
   try {
     await apiFetch('/api/notifications/read', {
       method: 'POST',
       body: JSON.stringify({ all: true }),
     });
-    showToast('All marked read');
+    if (appState.snapshot?.workspaces) {
+      for (const w of appState.snapshot.workspaces) {
+        w.justFinished = false;
+      }
+      renderTeamRoster(appState.snapshot);
+    }
+    showToast('All marked seen');
   } catch (err) {
     showToast(err.message);
+  } finally {
+    appState.markAllBusy = false;
+    els.markAllReadBtn.disabled = false;
+    els.markAllReadBtn.textContent = prevLabel;
   }
 });
 
 els.logoutBtn.addEventListener('click', async () => {
+  if (appState.logoutBusy) return;
+  appState.logoutBusy = true;
+  els.logoutBtn.disabled = true;
+  els.logoutBtn.setAttribute('aria-busy', 'true');
   try {
     const res = await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
     if (!res.ok && res.status !== 401) {
       const data = await res.json().catch(() => ({}));
-      showToast(data.error || `Could not sign out (${res.status})`);
+      showToast(data.error || `Could not sign out (${res.status})`, 'warn');
       return;
     }
     showAuthPrompt('Signed out.');
   } catch {
-    showToast('Could not sign out — check connection and try again.');
+    showToast('Could not sign out — check connection and try again.', 'warn');
+  } finally {
+    appState.logoutBusy = false;
+    els.logoutBtn.disabled = false;
+    els.logoutBtn.removeAttribute('aria-busy');
   }
 });
 
 els.authForm.addEventListener('submit', async (e) => {
   e.preventDefault();
+  if (appState.authBusy) return;
   const token = els.authTokenInput.value.trim();
   if (!token) return;
+  appState.authBusy = true;
+  els.authError.classList.add('hidden');
+  if (els.authSubmitBtn) {
+    els.authSubmitBtn.disabled = true;
+    els.authSubmitBtn.innerHTML = '<span class="inline-spinner" aria-hidden="true"></span><span>Signing in…</span>';
+  }
   try {
     await apiFetch('/api/auth/login', {
       method: 'POST',
@@ -2550,17 +3779,243 @@ els.authForm.addEventListener('submit', async (e) => {
   } catch (err) {
     els.authError.textContent = err.message;
     els.authError.classList.remove('hidden');
+  } finally {
+    appState.authBusy = false;
+    if (els.authSubmitBtn) {
+      els.authSubmitBtn.disabled = false;
+      els.authSubmitBtn.textContent = 'Sign in';
+    }
   }
 });
 
-// New Session Modal
+// New Session Modal & Working Directory Helper
+const LAST_CWD_PARENT_KEY = 'cmux_last_cwd_parent';
+let cwdSuggestSeq = 0;
+let cwdSuggestTimer = null;
+
+function collapsePathForDisplay(rawPath) {
+  if (!rawPath || typeof rawPath !== 'string') return '';
+  const trimmed = rawPath.trim();
+  if (!trimmed) return '';
+  const homeMatch = trimmed.match(/^\/(?:Users|home)\/[^/]+(\/.*)?$/);
+  if (homeMatch) {
+    return homeMatch[1] ? `~${homeMatch[1]}` : '~';
+  }
+  return trimmed;
+}
+
+function ensureTrailingSlash(dirPath) {
+  if (!dirPath) return '~/';
+  return dirPath.endsWith('/') ? dirPath : `${dirPath}/`;
+}
+
+function getParentDirPrefix(rawPath) {
+  const collapsed = collapsePathForDisplay(rawPath);
+  if (!collapsed || collapsed === '~' || collapsed === '~/' || collapsed === '/') {
+    return collapsed === '/' ? '/' : '~/';
+  }
+  const withoutTrailing = collapsed.replace(/\/+$/, '');
+  const lastSlash = withoutTrailing.lastIndexOf('/');
+  if (lastSlash < 0) return '~/';
+  if (lastSlash === 0) return '/';
+  return `${withoutTrailing.slice(0, lastSlash)}/`;
+}
+
+function getKnownCwdBases() {
+  const counts = new Map();
+  const order = [];
+  const addBase = (base, weight = 1) => {
+    if (!base) return;
+    const norm = ensureTrailingSlash(collapsePathForDisplay(base));
+    if (!counts.has(norm)) order.push(norm);
+    counts.set(norm, (counts.get(norm) || 0) + weight);
+  };
+
+  const saved = localStorage.getItem(LAST_CWD_PARENT_KEY);
+  if (saved) addBase(saved, 1000);
+
+  for (const ws of appState.snapshot?.workspaces || []) {
+    const cwd = ws?.sidebar?.cwd;
+    if (!cwd) continue;
+    addBase(getParentDirPrefix(cwd), 1);
+  }
+
+  order.sort((a, b) => (counts.get(b) || 0) - (counts.get(a) || 0));
+  if (!order.includes('~/')) order.push('~/');
+  return order.slice(0, 5);
+}
+
+function updateCwdHelperVisibility() {
+  if (!els.wsCwdHelper) return;
+  const basesVisible = els.wsCwdBases && !els.wsCwdBases.classList.contains('hidden');
+  const sugVisible = els.wsCwdSuggestions && !els.wsCwdSuggestions.classList.contains('hidden');
+  els.wsCwdHelper.classList.toggle('hidden', !basesVisible && !sugVisible);
+}
+
+function renderCwdBases(bases) {
+  if (!els.wsCwdBases) return;
+  const currentParent = getParentDirPrefix(els.wsCwdInput.value);
+  const currentVal = ensureTrailingSlash(collapsePathForDisplay(els.wsCwdInput.value));
+  // Show quick-jump base row only when there are multiple distinct roots to switch between
+  if (!bases || bases.length <= 1) {
+    els.wsCwdBases.replaceChildren();
+    els.wsCwdBases.classList.add('hidden');
+    updateCwdHelperVisibility();
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  for (const base of bases) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'cwd-chip cwd-chip-base';
+    if (currentVal === base || currentParent === base) {
+      btn.classList.add('is-selected');
+    }
+    btn.textContent = base;
+    btn.addEventListener('click', () => {
+      els.wsCwdInput.value = base;
+      focusCwdAtEnd();
+      renderCwdBases(getKnownCwdBases());
+      scheduleCwdSuggestions(base, 0);
+    });
+    frag.appendChild(btn);
+  }
+  els.wsCwdBases.replaceChildren(frag);
+  els.wsCwdBases.classList.remove('hidden');
+  updateCwdHelperVisibility();
+}
+
+function renderCwdSuggestions(entries) {
+  if (!els.wsCwdSuggestions) return;
+  if (!entries || entries.length === 0) {
+    els.wsCwdSuggestions.replaceChildren();
+    els.wsCwdSuggestions.classList.add('hidden');
+    updateCwdHelperVisibility();
+    return;
+  }
+
+  const currentNorm = collapsePathForDisplay(els.wsCwdInput.value).replace(/\/+$/, '');
+  const frag = document.createDocumentFragment();
+  for (const entry of entries) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'cwd-chip';
+    if (entry.path === currentNorm) {
+      btn.classList.add('is-selected');
+    }
+    btn.textContent = entry.name;
+    btn.title = entry.path;
+    btn.addEventListener('click', () => {
+      els.wsCwdInput.value = entry.path;
+      if (!els.wsNameInput.value.trim()) {
+        els.wsNameInput.placeholder = `e.g. ${entry.name}`;
+      }
+      // Keep sibling row intact so user can tap a different folder if desired
+      for (const child of els.wsCwdSuggestions.children) {
+        child.classList.toggle('is-selected', child === btn);
+      }
+      renderCwdBases(getKnownCwdBases());
+    });
+    frag.appendChild(btn);
+  }
+  els.wsCwdSuggestions.replaceChildren(frag);
+  els.wsCwdSuggestions.classList.remove('hidden');
+  updateCwdHelperVisibility();
+}
+
+function focusCwdAtEnd() {
+  els.wsCwdInput.focus();
+  try {
+    const len = els.wsCwdInput.value.length;
+    els.wsCwdInput.setSelectionRange(len, len);
+  } catch {
+    // ignore
+  }
+}
+
+function scheduleCwdSuggestions(query, delayMs = 110) {
+  clearTimeout(cwdSuggestTimer);
+  const run = async () => {
+    const seq = ++cwdSuggestSeq;
+    let loadingTimer = null;
+    if (els.wsCwdSuggestions && els.wsCwdSuggestions.children.length === 0) {
+      loadingTimer = setTimeout(() => {
+        if (seq !== cwdSuggestSeq || els.newWsOverlay.classList.contains('hidden')) return;
+        const chip = document.createElement('span');
+        chip.className = 'cwd-chip cwd-chip-loading';
+        chip.innerHTML = '<span class="inline-spinner" aria-hidden="true"></span><span>Loading folders…</span>';
+        els.wsCwdSuggestions.replaceChildren(chip);
+        els.wsCwdSuggestions.classList.remove('hidden');
+        updateCwdHelperVisibility();
+      }, 180);
+    }
+    try {
+      const q = encodeURIComponent(query ?? '');
+      const data = await apiFetch(`/api/fs/dirs?q=${q}`);
+      clearTimeout(loadingTimer);
+      if (seq !== cwdSuggestSeq) return;
+      if (els.newWsOverlay.classList.contains('hidden')) return;
+      renderCwdSuggestions(data?.entries || []);
+    } catch {
+      clearTimeout(loadingTimer);
+      if (seq !== cwdSuggestSeq) return;
+      renderCwdSuggestions([]);
+    }
+  };
+  if (delayMs <= 0) {
+    void run();
+  } else {
+    cwdSuggestTimer = setTimeout(() => void run(), delayMs);
+  }
+}
+
+function stepUpCwd() {
+  const raw = els.wsCwdInput.value.trim();
+  const next = getParentDirPrefix(raw);
+  els.wsCwdInput.value = next;
+  focusCwdAtEnd();
+  renderCwdBases(getKnownCwdBases());
+  scheduleCwdSuggestions(next, 0);
+}
+
 function openNewWsModal() {
+  if (!isSessionLive()) {
+    const label = appState.connectionText || 'Offline';
+    showToast(
+      label === 'Offline'
+        ? 'Mac is offline — reconnect cmux to start a session'
+        : `Not connected (${label}) — wait for Live before launching`,
+      'warn'
+    );
+    if (
+      !document.hidden &&
+      !appState.eventSource &&
+      els.authOverlay.classList.contains('hidden') &&
+      els.forbiddenBanner.classList.contains('hidden')
+    ) {
+      connectStream();
+    }
+    return;
+  }
   els.newWsError.classList.add('hidden');
+  els.wsNameInput.placeholder = 'e.g. auth-refactor';
+  const bases = getKnownCwdBases();
+  const defaultBase = bases[0] || '~/';
+  els.wsCwdInput.placeholder = `${defaultBase}project`;
+  if (!els.wsCwdInput.value.trim()) {
+    els.wsCwdInput.value = defaultBase;
+  }
   els.newWsOverlay.classList.remove('hidden');
+  renderCwdBases(bases);
+  scheduleCwdSuggestions(els.wsCwdInput.value, 0);
   els.wsNameInput.focus();
 }
 
 function closeNewWsModal() {
+  if (appState.newWsBusy) return;
+  clearTimeout(cwdSuggestTimer);
+  cwdSuggestSeq += 1;
   els.newWsOverlay.classList.add('hidden');
 }
 
@@ -2571,31 +4026,174 @@ els.newWsOverlay.addEventListener('click', (e) => {
   if (e.target === els.newWsOverlay) closeNewWsModal();
 });
 
+if (els.wsCwdUpBtn) {
+  els.wsCwdUpBtn.addEventListener('click', stepUpCwd);
+}
+
+els.wsCwdInput.addEventListener('input', () => {
+  renderCwdBases(getKnownCwdBases());
+  scheduleCwdSuggestions(els.wsCwdInput.value, 110);
+});
+
+els.wsCwdInput.addEventListener('focus', () => {
+  const val = els.wsCwdInput.value;
+  if (val.endsWith('/')) {
+    requestAnimationFrame(() => {
+      try {
+        els.wsCwdInput.setSelectionRange(val.length, val.length);
+      } catch {
+        // ignore
+      }
+    });
+  }
+});
+
 els.newWsForm.addEventListener('submit', async (e) => {
   e.preventDefault();
+  if (appState.newWsBusy) return;
+  appState.newWsBusy = true;
+  els.newWsError.classList.add('hidden');
+  const cancelBtn = $('cancel-new-ws');
+  const closeBtn = $('close-new-ws');
+  if (els.newWsSubmitBtn) {
+    els.newWsSubmitBtn.disabled = true;
+    els.newWsSubmitBtn.innerHTML = '<span class="inline-spinner" aria-hidden="true"></span><span>Launching…</span>';
+  }
+  if (cancelBtn) cancelBtn.disabled = true;
+  if (closeBtn) closeBtn.disabled = true;
   try {
+    const rawCwd = els.wsCwdInput.value.trim();
+    const cleanedCwd =
+      rawCwd && rawCwd !== '/' && rawCwd !== '~/'
+        ? rawCwd.replace(/\/+$/, '')
+        : rawCwd || undefined;
     await apiFetch('/api/workspaces', {
       method: 'POST',
       body: JSON.stringify({
         name: els.wsNameInput.value.trim() || undefined,
-        cwd: els.wsCwdInput.value.trim() || undefined,
+        cwd: cleanedCwd,
         command: els.wsCmdInput.value.trim() || undefined,
       }),
     });
+    if (rawCwd) {
+      const rememberedParent = rawCwd.endsWith('/')
+        ? ensureTrailingSlash(collapsePathForDisplay(rawCwd))
+        : getParentDirPrefix(rawCwd);
+      localStorage.setItem(LAST_CWD_PARENT_KEY, rememberedParent);
+    }
     els.wsNameInput.value = '';
     els.wsCwdInput.value = '';
     els.wsCmdInput.value = '';
+    appState.newWsBusy = false;
     closeNewWsModal();
     showToast('Session launched');
   } catch (err) {
     els.newWsError.textContent = err.message;
     els.newWsError.classList.remove('hidden');
+  } finally {
+    appState.newWsBusy = false;
+    if (els.newWsSubmitBtn) {
+      els.newWsSubmitBtn.disabled = false;
+      els.newWsSubmitBtn.textContent = 'Launch';
+    }
+    if (cancelBtn) cancelBtn.disabled = false;
+    if (closeBtn) closeBtn.disabled = false;
   }
 });
 
 // Detail view controls
 $('back-btn').addEventListener('click', closeSurfaceView);
 setupEdgeSwipeBack();
+
+// Keep layout tightly pinned to the iOS visualViewport so there is no gap above the keyboard
+function setupVisualViewportSync() {
+  const vv = window.visualViewport;
+  const appEl = els.app;
+  if (!vv || !appEl) return;
+
+  let baseViewportHeight = Math.max(window.innerHeight || 0, Math.round(vv.height || 0));
+  let wasKbOpen = false;
+  let lastHeightPx = '';
+  let lastTopPx = '';
+  let settleTimers = [];
+
+  const clearSettleTimers = () => {
+    for (const id of settleTimers) clearTimeout(id);
+    settleTimers = [];
+  };
+
+  const sync = () => {
+    const vvHeight = Math.round(vv.height || window.innerHeight || 0);
+    const vvTop = Math.max(0, Math.round(vv.offsetTop || 0));
+    const innerH = Math.round(window.innerHeight || vvHeight);
+
+    const active = document.activeElement;
+    const inputFocused = Boolean(
+      active &&
+        (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT' || active.isContentEditable)
+    );
+
+    if (!inputFocused && innerH === vvHeight) {
+      baseViewportHeight = innerH;
+    } else if (vvHeight > baseViewportHeight) {
+      baseViewportHeight = vvHeight;
+    }
+
+    const kbOpen =
+      innerH - vvHeight > 100 || (inputFocused && baseViewportHeight - vvHeight > 100);
+
+    if (kbOpen) {
+      const heightPx = `${vvHeight}px`;
+      const topPx = `${vvTop}px`;
+      if (heightPx !== lastHeightPx) {
+        appEl.style.setProperty('--app-height', heightPx);
+        lastHeightPx = heightPx;
+      }
+      if (topPx !== lastTopPx) {
+        appEl.style.setProperty('--vv-top', topPx);
+        lastTopPx = topPx;
+      }
+      if (!wasKbOpen) {
+        appEl.classList.add('kb-open');
+      }
+      if (window.scrollY !== 0) {
+        window.scrollTo(0, 0);
+      }
+      if (!els.surfaceView.classList.contains('hidden') && appState.pinnedBottom && els.terminalScroll) {
+        els.terminalScroll.scrollTop = els.terminalScroll.scrollHeight;
+      }
+    } else if (wasKbOpen || lastHeightPx || lastTopPx) {
+      appEl.classList.remove('kb-open');
+      appEl.style.removeProperty('--app-height');
+      appEl.style.removeProperty('--vv-top');
+      lastHeightPx = '';
+      lastTopPx = '';
+    }
+
+    wasKbOpen = kbOpen;
+  };
+
+  const scheduleSettleSync = () => {
+    clearSettleTimers();
+    sync();
+    settleTimers.push(setTimeout(sync, 60));
+    settleTimers.push(setTimeout(sync, 260));
+    settleTimers.push(setTimeout(sync, 450));
+  };
+
+  vv.addEventListener('resize', sync);
+  vv.addEventListener('scroll', sync);
+  window.addEventListener('resize', sync);
+  window.addEventListener('orientationchange', () => {
+    baseViewportHeight = 0;
+    scheduleSettleSync();
+  });
+  document.addEventListener('focusin', scheduleSettleSync);
+  document.addEventListener('focusout', scheduleSettleSync);
+  sync();
+}
+
+setupVisualViewportSync();
 
 // Dismiss iOS keyboard smoothly when tapping or scrolling outside the input
 function setupKeyboardDismiss() {
@@ -3111,6 +4709,40 @@ for (const btn of keyButtons) {
     if (key) void sendKey(key, true);
   });
 }
+
+function handleLockedControlTap() {
+  const lock = getControlLockInfo();
+  if (!lock.locked) return;
+  showToast(
+    lock.toastText || 'Controls temporarily paused while syncing',
+    lock.tone === 'error' || lock.tone === 'warn' ? 'warn' : 'info'
+  );
+  if (
+    !document.hidden &&
+    !appState.eventSource &&
+    els.authOverlay.classList.contains('hidden') &&
+    els.forbiddenBanner.classList.contains('hidden')
+  ) {
+    connectStream();
+  }
+}
+
+if (els.rawKeysStrip) {
+  els.rawKeysStrip.addEventListener('click', (e) => {
+    if (els.rawKeysStrip.classList.contains('is-locked')) {
+      e.preventDefault();
+      handleLockedControlTap();
+    }
+  });
+}
+
+els.composerForm.addEventListener('click', (e) => {
+  if (els.composerForm.classList.contains('is-locked') || appState.sendingPrompt) {
+    if (!e.target.closest('button:not(:disabled)')) {
+      handleLockedControlTap();
+    }
+  }
+});
 
 els.promptInput.addEventListener('input', () => {
   saveCurrentDraft();

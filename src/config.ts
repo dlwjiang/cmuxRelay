@@ -22,6 +22,7 @@ export interface AppConfig {
   maxSsePerIdentity: number;
   mockMode: boolean;
   publicDir: string;
+  pushStatePath?: string;
 }
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -85,6 +86,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     maxSsePerIdentity: parsePositiveInt(env.MAX_SSE_PER_IDENTITY, 6),
     mockMode: parseBool(env.MOCK_MODE, false),
     publicDir: path.resolve(__dirname, '..', 'public'),
+    pushStatePath: env.PUSH_STATE_PATH?.trim() || undefined,
   };
 }
 
