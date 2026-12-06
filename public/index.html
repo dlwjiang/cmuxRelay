@@ -66,7 +66,7 @@
           <p class="auth-hint">
             Tip: Scan <strong>Pair iPhone (QR Code)</strong> from the Relay menu bar on your Mac to skip pasting.
           </p>
-          <p id="auth-version" class="auth-version mono">Relay v28</p>
+          <p id="auth-version" class="auth-version mono">Relay v29</p>
         </form>
       </div>
 
@@ -120,16 +120,46 @@
         </form>
       </div>
 
+      <!-- Connection Diagnostics Modal -->
+      <div
+        id="conn-diag-overlay"
+        class="overlay hidden"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Connection diagnostics"
+      >
+        <div class="modal-card conn-diag-card">
+          <div class="modal-header">
+            <div class="conn-diag-title-wrap">
+              <span id="conn-diag-dot" class="dot dot-idle"></span>
+              <div>
+                <h2>Connection</h2>
+                <p id="conn-diag-sub" class="muted conn-diag-sub mono">Connecting…</p>
+              </div>
+            </div>
+            <button type="button" id="close-conn-diag" class="icon-btn" aria-label="Close">×</button>
+          </div>
+          <div id="conn-diag-grid" class="conn-diag-grid"></div>
+          <div class="conn-diag-log-head">
+            <span>Recent events</span>
+            <span id="conn-diag-count" class="mono muted">0</span>
+          </div>
+          <div id="conn-diag-log" class="conn-diag-log mono" role="log" aria-live="off"></div>
+          <div class="modal-actions conn-diag-actions">
+            <button type="button" id="conn-diag-probe-btn" class="btn btn-secondary">Test Health</button>
+            <button type="button" id="conn-diag-copy-btn" class="btn btn-secondary">Copy Log</button>
+            <button type="button" id="conn-diag-retry-btn" class="btn btn-primary">Retry Now</button>
+          </div>
+        </div>
+      </div>
+
       <!-- Team Roster (Home View) -->
       <section id="deck-view" class="view deck-offline deck-connecting">
         <header class="topbar">
           <div class="brand">
             <img class="brand-icon" src="/apple-touch-icon.png" alt="" width="22" height="22" />
             <span class="brand-mark">Relay</span>
-            <span id="conn-pill" class="conn-pill is-connecting">
-              <span class="dot dot-idle"></span>
-              <span id="conn-text">Connecting</span>
-            </span>
+            <span id="brand-conn-dot" class="brand-conn-dot dot dot-idle is-connecting" aria-hidden="true"></span>
           </div>
           <div class="topbar-actions">
             <button id="push-toggle-btn" class="push-btn hidden" type="button" aria-label="Agent alerts and badges" title="Enable agent alerts & Home Screen badges">
@@ -162,7 +192,20 @@
 
         <div class="pulse-bar">
           <span id="team-summary" class="pulse-summary">Loading team…</span>
-          <span id="telem-sync" class="pulse-sync mono"></span>
+          <div class="pulse-meta">
+            <span id="telem-sync" class="pulse-sync mono"></span>
+            <button
+              id="conn-pill"
+              class="conn-pill is-connecting"
+              type="button"
+              aria-live="polite"
+              aria-haspopup="dialog"
+              title="Connection diagnostics"
+            >
+              <span class="dot dot-idle"></span>
+              <span id="conn-text">Connecting</span>
+            </button>
+          </div>
         </div>
 
         <div class="ptr-wrap">
@@ -235,7 +278,7 @@
                 type="button"
                 aria-live="polite"
               >
-                Relay v28
+                Relay v29
               </button>
             </footer>
           </main>
@@ -270,10 +313,17 @@
             <div id="detail-subtitle" class="detail-subtitle mono">surface</div>
           </div>
           <div class="detail-right">
-            <span id="detail-conn-pill" class="detail-conn-pill hidden" role="status" aria-live="polite">
+            <button
+              id="detail-conn-pill"
+              class="detail-conn-pill hidden"
+              type="button"
+              aria-live="polite"
+              aria-haspopup="dialog"
+              title="Connection diagnostics"
+            >
               <span class="dot dot-idle"></span>
               <span id="detail-conn-text">Syncing</span>
-            </span>
+            </button>
           </div>
         </header>
 
@@ -282,15 +332,24 @@
 
         <div id="surface-warning-banner" class="surface-warning hidden"></div>
 
-        <!-- Live Raw Terminal -->
+        <!-- Live Terminal (Classic / TermPrism) -->
         <div id="tab-raw" class="tab-panel">
-          <div class="raw-keys-strip" aria-label="Terminal keys">
-            <button class="key-btn" data-key="enter" type="button" disabled>Enter</button>
-            <button class="key-btn" data-key="escape" type="button" disabled>Esc</button>
-            <button class="key-btn key-danger" data-key="ctrl+c" type="button" disabled>^C</button>
-            <button class="key-btn" data-key="tab" type="button" disabled>Tab</button>
-            <button class="key-btn" data-key="up" type="button" disabled>↑</button>
-            <button class="key-btn" data-key="down" type="button" disabled>↓</button>
+          <div class="raw-keys-bar">
+            <div class="raw-keys-strip" aria-label="Terminal keys">
+              <button class="key-btn" data-key="enter" type="button" disabled>Enter</button>
+              <button class="key-btn" data-key="escape" type="button" disabled>Esc</button>
+              <button class="key-btn key-danger" data-key="ctrl+c" type="button" disabled>^C</button>
+              <button class="key-btn" data-key="tab" type="button" disabled>Tab</button>
+              <button class="key-btn" data-key="up" type="button" disabled>↑</button>
+              <button class="key-btn" data-key="down" type="button" disabled>↓</button>
+            </div>
+            <div id="render-mode-toggle" class="render-mode-toggle" role="group" aria-label="Terminal view mode">
+              <button type="button" class="mode-seg-btn is-active" data-mode="classic" aria-pressed="true">Classic</button>
+              <button type="button" class="mode-seg-btn" data-mode="prism" aria-pressed="false">
+                <span id="prism-mode-spinner" class="mode-seg-spinner hidden" aria-hidden="true"></span>
+                <span>Prism</span>
+              </button>
+            </div>
           </div>
           <div id="terminal-wrap" class="ptr-wrap terminal-wrap">
             <div id="terminal-ptr" class="ptr-indicator ptr-indicator-term" aria-hidden="true">
@@ -306,6 +365,7 @@
             <div id="font-hud" class="font-hud hidden" aria-hidden="true">11.5px</div>
             <div id="terminal-scroll" class="terminal-scroll">
               <pre id="terminal-output" class="terminal-output"></pre>
+              <div id="prism-output" class="prism-output hidden" aria-live="off"></div>
               <button id="jump-bottom-btn" class="jump-bottom hidden" type="button">↓ Latest</button>
             </div>
             <div id="terminal-ptr-bottom" class="ptr-indicator ptr-indicator-term ptr-indicator-bottom" aria-hidden="true">

@@ -358,7 +358,8 @@ start_tailscale_layer() {
       mkdir -p "$TS_STATE_DIR"
       chmod 700 "$TS_STATE_DIR"
       rm -f "$TS_SOCK_FILE"
-      nohup "$tsd_bin" --tun=userspace-networking --statedir="$TS_STATE_DIR" --state="$TS_STATE_FILE" --socket="$TS_SOCK_FILE" >> "$TS_LOG_FILE" 2>&1 </dev/null &
+      # Unset PORT so tailscaled doesn't bind WireGuard UDP to the bridge's HTTP port via envknob.
+      env -u PORT nohup "$tsd_bin" --tun=userspace-networking --statedir="$TS_STATE_DIR" --state="$TS_STATE_FILE" --socket="$TS_SOCK_FILE" >> "$TS_LOG_FILE" 2>&1 </dev/null &
       echo $! > "$TS_PID_FILE"
       for _ in $(seq 1 25); do
         [[ -S "$TS_SOCK_FILE" ]] && break

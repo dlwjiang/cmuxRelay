@@ -583,6 +583,7 @@ test('direct Unix socket client handles auth, bad_password denial (no CLI bypass
                   'system.ping',
                   'system.tree',
                   'notification.list',
+                  'pane.list',
                   'surface.read_text',
                   'extension.sidebar.snapshot',
                   'events.stream',
@@ -645,6 +646,24 @@ test('direct Unix socket client handles auth, bad_password denial (no CLI bypass
                     listening_ports: [4380],
                     pull_request_urls: ['https://github.com/org/repo/pull/42'],
                     statuses: [],
+                  },
+                ],
+              },
+            })}\n`
+          );
+        } else if (req.method === 'pane.list') {
+          conn.write(
+            `${JSON.stringify({
+              id: req.id,
+              ok: true,
+              result: {
+                panes: [
+                  {
+                    ref: 'pane:1',
+                    columns: 132,
+                    rows: 42,
+                    surface_refs: ['surface:1'],
+                    surface_ids: ['SURF-UUID-1'],
                   },
                 ],
               },
@@ -763,6 +782,8 @@ test('direct Unix socket client handles auth, bad_password denial (no CLI bypass
 
     const screen = await client.readScreen({ workspace: 'workspace:1', surface: 'surface:1', lines: 200 });
     assert.equal(screen.text, 'hello over direct unix socket\n❯ ');
+    assert.equal(screen.paneWidth, 132);
+    assert.equal(screen.paneHeight, 42);
 
     // Viewport-only probe (scrollback: false) must omit lines on the wire
     const probeScreen = await client.readScreen({

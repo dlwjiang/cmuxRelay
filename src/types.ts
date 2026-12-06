@@ -45,6 +45,8 @@ export interface SurfaceSummary {
   role?: SurfaceRole;
   activity?: AgentActivityState;
   url?: string;
+  columns?: number;
+  rows?: number;
   selected: boolean;
   focused: boolean;
   paneRef: string;
@@ -161,6 +163,8 @@ export interface ScreenSnapshot {
   surfaceRef: string;
   text: string;
   lines: number;
+  paneWidth?: number;
+  paneHeight?: number;
   truncated: boolean;
   fetchedAt: string;
   hash: string;
@@ -252,6 +256,100 @@ export interface ReadScreenOptions {
   lines?: number;
   scrollback?: boolean;
   priority?: 'interactive' | 'background';
+}
+
+export interface TermPrismSpan {
+  type:
+    | 'url'
+    | 'path'
+    | 'id'
+    | 'cmd'
+    | 'flag'
+    | 'metric'
+    | 'status_ok'
+    | 'status_err'
+    | 'mention'
+    | string;
+  start: number;
+  end: number;
+  text: string;
+}
+
+export interface TermPrismProgress {
+  label?: string;
+  pct?: number | null;
+  frac?: string | null;
+  rate?: string | null;
+  eta?: string | null;
+  kind?: string;
+}
+
+export interface TermPrismTable {
+  headers: string[] | null;
+  rows: string[][];
+  alignments: Array<'left' | 'right'>;
+}
+
+export type TermPrismModelId = 'v4-tiny' | 'v3-tiny' | 'v3-small';
+
+export interface TermPrismAnsiStyle {
+  start: number;
+  end: number;
+  tone?: string;
+  bold?: boolean;
+  dim?: boolean;
+}
+
+export interface TermPrismBlock {
+  role: string;
+  text: string;
+  indent?: number;
+  collapse?: boolean;
+  coalesce?: boolean;
+  timestamp?: string | null;
+  source?: string | null;
+  spans?: TermPrismSpan[];
+  ansiStyles?: TermPrismAnsiStyle[];
+  progress?: TermPrismProgress | null;
+  supersededFrames?: number;
+  table?: TermPrismTable | null;
+  coalesceCount?: number;
+  coalescedItems?: string[];
+  latenciesMs?: number[];
+  lastTimestamp?: string | null;
+  sourceRange?: [number, number];
+}
+
+export interface TermPrismParseStats {
+  timingMs: number;
+  inferMs: number;
+  tokenCount: number;
+  windowCount: number;
+  cachedWindows: number;
+  inferredWindows: number;
+  paneWidth?: number | null;
+  model: TermPrismModelId;
+  runtimeVersion: string;
+  cacheHit: boolean;
+}
+
+export interface TermPrismParseResult {
+  surfaceRef?: string;
+  hash: string;
+  blocks: TermPrismBlock[];
+  stats: TermPrismParseStats;
+}
+
+export interface TermPrismStatus {
+  available: boolean;
+  loaded: boolean;
+  installing: boolean;
+  model: TermPrismModelId;
+  modelFile: string;
+  source?: 'env' | 'cache' | 'bundle' | 'dev-sibling' | null;
+  assetsDir?: string | null;
+  runtimeVersion: string;
+  error?: string;
 }
 
 export interface CmuxClient {

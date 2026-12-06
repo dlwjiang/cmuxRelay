@@ -38,6 +38,8 @@ import {
 const META_CACHE_TTL_MS = 60_000;
 const HEALTH_CACHE_TTL_MS = 10_000;
 const SIDEBAR_CACHE_TTL_MS = 60_000;
+const GEOMETRY_CACHE_TTL_MS = 15_000;
+const GEOMETRY_POLL_TTL_MS = 4_000;
 const SOCKET_RETRY_BACKOFF_MS = 15_000;
 const SIDEBAR_CONCURRENCY = 4;
 const DEFAULT_MAX_STDOUT_BYTES = 256 * 1024;
@@ -62,6 +64,60 @@ function asBool(value: unknown): boolean {
 
 function asArray(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];
+}
+
+function asPositiveInt(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
+  const rounded = Math.round(value);
+  return rounded > 0 ? rounded : undefined;
+}
+
+export interface SurfaceGeometry {
+  columns: number;
+  rows?: number;
+}
+
+export function normalizePaneGeometry(raw: unknown): Map<string, SurfaceGeometry> {
+  const out = new Map<string, SurfaceGeometry>();
+  const root = asRecord(raw);
+  const panes = Array.isArray(raw)
+    ? raw
+    : asArray(root?.panes ?? root?.result);
+
+  for (const entry of panes) {
+    const pane = asRecord(entry);
+    if (!pane) continue;
+    const columns = asPositiveInt(pane.columns ?? pane.cols ?? pane.width);
+    if (!columns) continue;
+    const rows = asPositiveInt(pane.rows ?? pane.height);
+    const geom: SurfaceGeometry = rows ? { columns, rows } : { columns };
+
+    const ids = new Set<string>();
+    for (const sRef of asArray(pane.surface_refs)) {
+      const s = asString(sRef);
+      if (s) ids.add(s);
+    }
+    for (const sId of asArray(pane.surface_ids)) {
+      const s = asString(sId);
+      if (s) ids.add(s);
+    }
+    const selRef = asString(pane.selected_surface_ref);
+    if (selRef) ids.add(selRef);
+    const selId = asString(pane.selected_surface_id);
+    if (selId) ids.add(selId);
+    for (const surfEntry of asArray(pane.surfaces)) {
+      const surf = asRecord(surfEntry);
+      if (!surf) continue;
+      const sRef = asString(surf.ref) ?? asString(surf.surface_ref);
+      const sId = asString(surf.id) ?? asString(surf.surface_id) ?? asString(surf.uuid);
+      if (sRef) ids.add(sRef);
+      if (sId) ids.add(sId);
+    }
+    for (const id of ids) {
+      out.set(id, geom);
+    }
+  }
+  return out;
 }
 
 export function normalizeAgentState(raw: unknown): AgentActivityState {
@@ -561,6 +617,8 @@ export function normalizeTree(
           if (!surf) continue;
           const surfRef = asString(surf.ref) ?? asString(surf.id) ?? asString(surf.surface_id);
           if (!surfRef) continue;
+          const surfCols = asPositiveInt(surf.columns ?? surf.cols ?? pane.columns ?? pane.cols);
+          const surfRows = asPositiveInt(surf.rows ?? pane.rows);
           surfaces.push({
             ref: surfRef,
             uuid: asString(surf.uuid) ?? (surfRef !== asString(surf.id) ? asString(surf.id) : undefined),
@@ -571,6 +629,8 @@ export function normalizeTree(
               surfRef,
             type: normalizeSurfaceType(surf.type ?? surf.kind),
             url: asString(surf.url),
+            ...(surfCols ? { columns: surfCols } : {}),
+            ...(surfRows ? { rows: surfRows } : {}),
             selected: asBool(surf.selected),
             focused: asBool(surf.focused) || asBool(surf.active) || (paneFocused && asBool(surf.selected)),
             paneRef,
@@ -664,6 +724,18 @@ export class RealCmuxClient implements CmuxClient {
   private readonly workspaceRefByUuid = new Map<string, string>();
   private readonly surfaceUuidByRef = new Map<string, string>();
   private readonly surfaceRefByUuid = new Map<string, string>();
+  private readonly surfaceWorkspaceByRef = new Map<string, string>();
+
+  // Scoped event-driven pane geometry cache (populated via pane.list / list-panes)
+  private readonly surfaceGeometryCache = new Map<string, SurfaceGeometry & { fetchedAt: number }>();
+  private readonly workspaceGeometryFetched = new Map<
+    string,
+    { fetchedAt: number; fetchedGen: number; unsupported?: boolean }
+  >();
+  private readonly workspaceGeometryDirtyGen = new Map<string, number>();
+  private readonly workspaceGeometryInFlight = new Map<string, Promise<void>>();
+  private geometryEventSeq = 1;
+  private allGeometryGen = 1;
 
   // Scoped event-driven caches (generation-tracked so in-flight fetches never erase newer invalidations)
   private lastNotifications: NotificationItem[] = [];
@@ -730,18 +802,38 @@ export class RealCmuxClient implements CmuxClient {
     this.workspaceRefByUuid.clear();
     this.surfaceUuidByRef.clear();
     this.surfaceRefByUuid.clear();
+    this.surfaceWorkspaceByRef.clear();
     for (const ws of workspaces) {
       if (ws.uuid) {
         this.workspaceUuidByRef.set(ws.ref, ws.uuid);
         this.workspaceRefByUuid.set(ws.uuid, ws.ref);
       }
       for (const s of ws.surfaces) {
+        this.surfaceWorkspaceByRef.set(s.ref, ws.ref);
         if (s.uuid) {
           this.surfaceUuidByRef.set(s.ref, s.uuid);
           this.surfaceRefByUuid.set(s.uuid, s.ref);
+          this.surfaceWorkspaceByRef.set(s.uuid, ws.ref);
+        }
+        const cachedGeom =
+          this.surfaceGeometryCache.get(s.ref) ??
+          (s.uuid ? this.surfaceGeometryCache.get(s.uuid) : undefined);
+        if (cachedGeom) {
+          if (!s.columns) s.columns = cachedGeom.columns;
+          if (!s.rows && cachedGeom.rows) s.rows = cachedGeom.rows;
         }
       }
     }
+  }
+
+  private markAllGeometryDirty(): void {
+    this.geometryEventSeq += 1;
+    this.allGeometryGen = this.geometryEventSeq;
+  }
+
+  private markWorkspaceGeometryDirty(wsRef: string): void {
+    this.geometryEventSeq += 1;
+    this.workspaceGeometryDirtyGen.set(wsRef, this.geometryEventSeq);
   }
 
   private markNotificationsDirty(): void {
@@ -760,10 +852,12 @@ export class RealCmuxClient implements CmuxClient {
 
   private noteEventForCache(frame: CmuxEventFrame): void {
     if (frame.bootId && this.lastEventBootId && frame.bootId !== this.lastEventBootId) {
-      // cmux restarted: invalidate all cached sidebars & notifications
+      // cmux restarted: invalidate all cached sidebars, notifications & geometry
       this.markAllSidebarsDirty();
       this.markNotificationsDirty();
+      this.markAllGeometryDirty();
       this.sidebarCache.clear();
+      this.surfaceGeometryCache.clear();
     }
     if (frame.bootId) this.lastEventBootId = frame.bootId;
     if (typeof frame.seq === 'number') this.lastEventSeq = frame.seq;
@@ -771,6 +865,7 @@ export class RealCmuxClient implements CmuxClient {
     if (frame.gap) {
       this.markAllSidebarsDirty();
       this.markNotificationsDirty();
+      this.markAllGeometryDirty();
       return;
     }
     if (frame.isAck || frame.isHeartbeat) return;
@@ -779,7 +874,27 @@ export class RealCmuxClient implements CmuxClient {
     const catLower = (frame.category ?? '').toLowerCase();
     const wsRef =
       frame.workspaceRef ??
-      (frame.workspaceUuid ? this.workspaceRefByUuid.get(frame.workspaceUuid) : undefined);
+      (frame.workspaceUuid ? this.workspaceRefByUuid.get(frame.workspaceUuid) : undefined) ??
+      (frame.surfaceRef ? this.surfaceWorkspaceByRef.get(frame.surfaceRef) : undefined);
+
+    if (
+      nameLower.includes('resize') ||
+      nameLower.includes('pane') ||
+      nameLower.includes('split') ||
+      nameLower.includes('layout') ||
+      nameLower.includes('window') ||
+      nameLower.includes('geometry') ||
+      nameLower.includes('surface') ||
+      catLower.includes('pane') ||
+      catLower.includes('layout') ||
+      catLower.includes('window')
+    ) {
+      if (wsRef) {
+        this.markWorkspaceGeometryDirty(wsRef);
+      } else {
+        this.markAllGeometryDirty();
+      }
+    }
 
     if (catLower.includes('notif') || nameLower.includes('notif')) {
       this.markNotificationsDirty();
@@ -808,7 +923,7 @@ export class RealCmuxClient implements CmuxClient {
     params: Record<string, unknown>,
     timeoutMs: number,
     priority: LimiterPriority = 'interactive'
-  ): Promise<{ ok: true; result: T } | { ok: false }> {
+  ): Promise<{ ok: true; result: T } | { ok: false; unsupported?: boolean }> {
     if (!this.canUseSocket()) return { ok: false };
     try {
       const result = await this.socketClient.callRead<T>(method, params, timeoutMs, priority);
@@ -819,7 +934,7 @@ export class RealCmuxClient implements CmuxClient {
         throw err;
       }
       if (err instanceof CmuxSocketUnsupportedError) {
-        return { ok: false };
+        return { ok: false, unsupported: true };
       }
       if (err instanceof CmuxSocketTransportError) {
         this.socketBackoffUntil = Date.now() + SOCKET_RETRY_BACKOFF_MS;
@@ -1347,6 +1462,16 @@ export class RealCmuxClient implements CmuxClient {
         this.sidebarDirtyGen.delete(dirtyRef);
       }
     }
+    for (const wsKey of this.workspaceGeometryFetched.keys()) {
+      if (wsKey !== '_default' && !liveRefs.has(wsKey)) {
+        this.workspaceGeometryFetched.delete(wsKey);
+      }
+    }
+    for (const wsKey of this.workspaceGeometryDirtyGen.keys()) {
+      if (!liveRefs.has(wsKey)) {
+        this.workspaceGeometryDirtyGen.delete(wsKey);
+      }
+    }
 
     const workspacesNeedingSidebar: Array<{ ws: WorkspaceSummary; requiredGen: number }> = [];
     for (const ws of workspaces) {
@@ -1523,12 +1648,121 @@ export class RealCmuxClient implements CmuxClient {
     };
   }
 
+  private async refreshWorkspaceGeometry(
+    wsKey: string,
+    targetWorkspace: string | undefined,
+    priority: LimiterPriority
+  ): Promise<void> {
+    const existing = this.workspaceGeometryInFlight.get(wsKey);
+    if (existing) return existing;
+
+    const requiredGen = Math.max(
+      this.allGeometryGen,
+      this.workspaceGeometryDirtyGen.get(wsKey) ?? 0
+    );
+
+    const task = (async () => {
+      try {
+        const sockParams: Record<string, unknown> = targetWorkspace
+          ? { workspace_id: targetWorkspace }
+          : {};
+        let raw: unknown = null;
+        const sock = await this.trySocketRead('pane.list', sockParams, 2500, priority);
+        if (sock.ok) {
+          raw = sock.result;
+        } else if (sock.unsupported) {
+          // Direct socket is live but does not expose pane.list; avoid spawning CLI on every read.
+          this.workspaceGeometryFetched.set(wsKey, {
+            fetchedAt: Date.now(),
+            fetchedGen: requiredGen,
+            unsupported: true,
+          });
+          return;
+        } else {
+          const args = ['list-panes'];
+          if (targetWorkspace) args.push('--workspace', targetWorkspace);
+          raw = await this.runJson(args, 3000);
+        }
+        const parsed = normalizePaneGeometry(raw);
+        const now = Date.now();
+        for (const [id, geom] of parsed.entries()) {
+          const entry = { ...geom, fetchedAt: now };
+          this.surfaceGeometryCache.set(id, entry);
+          const mappedRef = this.surfaceRefByUuid.get(id);
+          if (mappedRef) this.surfaceGeometryCache.set(mappedRef, entry);
+          const mappedUuid = this.surfaceUuidByRef.get(id);
+          if (mappedUuid) this.surfaceGeometryCache.set(mappedUuid, entry);
+        }
+        this.workspaceGeometryFetched.set(wsKey, { fetchedAt: now, fetchedGen: requiredGen });
+      } catch (err) {
+        if (err instanceof CmuxSocketAuthError) throw err;
+        // Best-effort: never fail readScreen if pane geometry lookup is unavailable
+      }
+    })().finally(() => {
+      if (this.workspaceGeometryInFlight.get(wsKey) === task) {
+        this.workspaceGeometryInFlight.delete(wsKey);
+      }
+    });
+
+    this.workspaceGeometryInFlight.set(wsKey, task);
+    return task;
+  }
+
+  private async resolveSurfaceGeometry(
+    workspace: string | undefined,
+    surface: string,
+    priority: LimiterPriority
+  ): Promise<SurfaceGeometry | undefined> {
+    const lookupCached = (): SurfaceGeometry | undefined => {
+      const direct = this.surfaceGeometryCache.get(surface);
+      if (direct) return { columns: direct.columns, rows: direct.rows };
+      const uuid = this.surfaceUuidByRef.get(surface);
+      if (uuid) {
+        const byUuid = this.surfaceGeometryCache.get(uuid);
+        if (byUuid) return { columns: byUuid.columns, rows: byUuid.rows };
+      }
+      return undefined;
+    };
+
+    // Background activity probes do not need to pay for pane.list refreshes
+    if (priority === 'background') {
+      return lookupCached();
+    }
+
+    const wsRef = workspace ?? this.surfaceWorkspaceByRef.get(surface);
+    const wsKey = wsRef ?? '_default';
+    const targetWorkspace = this.resolveWorkspaceId(wsRef);
+    const requiredGen = Math.max(
+      this.allGeometryGen,
+      this.workspaceGeometryDirtyGen.get(wsKey) ?? 0
+    );
+    const fetched = this.workspaceGeometryFetched.get(wsKey);
+    const ttlMs = this.eventStreamActive ? GEOMETRY_CACHE_TTL_MS : GEOMETRY_POLL_TTL_MS;
+    const isFresh =
+      fetched !== undefined &&
+      fetched.fetchedGen >= requiredGen &&
+      Date.now() - fetched.fetchedAt < ttlMs &&
+      (fetched.unsupported === true || lookupCached() !== undefined);
+
+    if (!isFresh) {
+      await this.refreshWorkspaceGeometry(wsKey, targetWorkspace, priority);
+    }
+    return lookupCached();
+  }
+
   async readScreen(params: ReadScreenOptions): Promise<ScreenSnapshot> {
     const lines = Math.max(20, Math.min(params.lines ?? 200, 1500));
     const scrollback = params.scrollback !== false;
     const priority: LimiterPriority = params.priority ?? 'interactive';
     const targetSurface = this.resolveSurfaceId(params.surface);
     const targetWorkspace = this.resolveWorkspaceId(params.workspace);
+
+    // Resolve pane geometry in parallel with screen read (cached & invalidated on resize events)
+    const geometryPromise = this.resolveSurfaceGeometry(
+      params.workspace,
+      params.surface,
+      priority
+    ).catch(() => undefined);
 
     // Read-first direct Unix socket path (zero CLI spawn when supported).
     // IMPORTANT: cmux 0.65.2 forces scrollback whenever `lines` / `--lines` is supplied, so omit
@@ -1588,11 +1822,13 @@ export class RealCmuxClient implements CmuxClient {
           .toString('utf8');
         truncated = true;
       }
+      const geom = await geometryPromise;
       return {
         workspaceRef: params.workspace,
         surfaceRef: params.surface,
         text: decodedText,
         lines,
+        ...(geom ? { paneWidth: geom.columns, ...(geom.rows ? { paneHeight: geom.rows } : {}) } : {}),
         truncated,
         fetchedAt: new Date().toISOString(),
         hash: hashText(decodedText),
@@ -1614,11 +1850,13 @@ export class RealCmuxClient implements CmuxClient {
       priority,
     });
     const text = trimViewportTail(rawStdout);
+    const geom = await geometryPromise;
     return {
       workspaceRef: params.workspace,
       surfaceRef: params.surface,
       text,
       lines,
+      ...(geom ? { paneWidth: geom.columns, ...(geom.rows ? { paneHeight: geom.rows } : {}) } : {}),
       truncated,
       fetchedAt: new Date().toISOString(),
       hash: hashText(text),

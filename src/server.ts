@@ -30,6 +30,7 @@ import { disposeGitProcesses, getGitDiff } from './git.ts';
 import { sharedProcessLimiter } from './limiter.ts';
 import { WebPushManager, type PushPayload } from './push.ts';
 import { computeScreenDelta } from './screen-delta.ts';
+import { TermPrismManager } from './termprism.ts';
 import { BRIDGE_VERSION } from './version.ts';
 import {
   AmbiguousMutationError,
@@ -101,6 +102,7 @@ interface PendingPushAlert {
 interface SseClient {
   id: number;
   clientId: string;
+  tabId?: string;
   res: http.ServerResponse;
   identity: string;
   sessionId?: string;
@@ -111,14 +113,20 @@ interface SseClient {
   wantBrief: boolean;
   wantDelta: boolean;
   wantCmuxEvents: boolean;
+  wantPrism: boolean;
   lastStateRevision?: string;
   lastScreenSurface?: string;
   lastScreenHash?: string;
   lastScreenRev: number;
   lastScreenLines?: string[];
+  lastPrismSurface?: string;
+  lastPrismHash?: string;
+  lastPrismPaneWidth?: number | null;
+  lastPrismRev?: number;
   draining: boolean;
   stalledSince: number | null;
   pendingStateFrame?: string;
+  pendingPrismFrame?: string;
   pendingScreen?:
     | {
         kind: 'screen';
@@ -505,6 +513,7 @@ export interface BridgeServerOptions {
   staleStatusClearMs?: number;
   postWriteBurstDelaysMs?: number[];
   pushManager?: WebPushManager;
+  termprism?: TermPrismManager;
   pushBgPollMs?: number;
   pushCooldownMs?: number;
   surfaceRecentChangeMs?: number;
@@ -534,6 +543,12 @@ export function createBridgeServer(
   let pendingSseTotal = 0;
   const screenStates = new Map<string, ScreenKeyState>();
   const caffeinate = new CaffeinateController({ mockMode: config.mockMode });
+  const termprism =
+    options.termprism ??
+    new TermPrismManager({
+      assetsDir: config.termprismDir,
+      model: config.termprismModel,
+    });
   const pushManager =
     options.pushManager ??
     new WebPushManager({
@@ -1196,6 +1211,13 @@ export function createBridgeServer(
         return;
       }
     }
+    if (sub.pendingPrismFrame) {
+      const frame = sub.pendingPrismFrame;
+      sub.pendingPrismFrame = undefined;
+      if (!writeRawSse(sub, frame, 'prism')) {
+        return;
+      }
+    }
     while (sub.pendingEvents.length > 0) {
       const frame = sub.pendingEvents.shift()!;
       if (!writeRawSse(sub, frame, 'event')) {
@@ -1207,7 +1229,7 @@ export function createBridgeServer(
   function writeRawSse(
     sub: SseClient,
     frame: string,
-    kind: 'state' | 'screen' | 'event' | 'keepalive'
+    kind: 'state' | 'screen' | 'prism' | 'event' | 'keepalive'
   ): boolean {
     if (!sseClients.has(sub.id)) return false;
     if (sub.res.writableEnded || sub.res.destroyed) {
@@ -1227,6 +1249,8 @@ export function createBridgeServer(
     if (sub.draining) {
       if (kind === 'state') {
         sub.pendingStateFrame = frame;
+      } else if (kind === 'prism') {
+        sub.pendingPrismFrame = frame;
       } else if (kind === 'event') {
         if (sub.pendingEvents.length >= 16) sub.pendingEvents.shift();
         sub.pendingEvents.push(frame);
@@ -1519,6 +1543,87 @@ export function createBridgeServer(
     writeRawSse(sub, errFrame, 'screen');
   }
 
+  function deliverPrismToSubscriber(
+    sub: SseClient,
+    rawScreen: ScreenSnapshot,
+    rev: number,
+    force = false
+  ): void {
+    if (shuttingDown || !sub.wantPrism || !sseClients.has(sub.id)) return;
+    if (!termprism.getStatus().available) return;
+    const targetPaneWidth = rawScreen.paneWidth ?? null;
+    if (
+      !force &&
+      sub.lastPrismSurface === rawScreen.surfaceRef &&
+      sub.lastPrismHash === rawScreen.hash &&
+      sub.lastPrismPaneWidth === targetPaneWidth
+    ) {
+      return;
+    }
+
+    const targetGen = sub.selectionGen;
+    const targetSurface = rawScreen.surfaceRef;
+    const targetHash = rawScreen.hash;
+
+    void termprism
+      .parseSurface(targetSurface, rawScreen.text, {
+        hash: targetHash,
+        paneWidth: targetPaneWidth,
+      })
+      .then((parsed) => {
+        if (
+          shuttingDown ||
+          !sseClients.has(sub.id) ||
+          !sub.wantPrism ||
+          sub.selectionGen !== targetGen ||
+          sub.surface !== targetSurface
+        ) {
+          return;
+        }
+        if (sub.lastScreenHash && sub.lastScreenHash !== targetHash) {
+          return;
+        }
+        sub.lastPrismSurface = targetSurface;
+        sub.lastPrismHash = targetHash;
+        sub.lastPrismPaneWidth = targetPaneWidth;
+        sub.lastPrismRev = rev;
+        const frame = formatSseFrame('prism', {
+          surfaceRef: targetSurface,
+          hash: targetHash,
+          paneWidth: parsed.stats.paneWidth ?? targetPaneWidth,
+          rev,
+          epoch: bridgeEpoch,
+          selectionGen: targetGen,
+          blocks: parsed.blocks,
+          stats: parsed.stats,
+        });
+        writeRawSse(sub, frame, 'prism');
+      })
+      .catch((err) => {
+        if (
+          shuttingDown ||
+          !sseClients.has(sub.id) ||
+          !sub.wantPrism ||
+          sub.selectionGen !== targetGen ||
+          sub.surface !== targetSurface
+        ) {
+          return;
+        }
+        writeRawSse(
+          sub,
+          formatSseFrame('prism_error', {
+            surfaceRef: targetSurface,
+            hash: targetHash,
+            rev,
+            epoch: bridgeEpoch,
+            selectionGen: targetGen,
+            error: err instanceof Error ? err.message : String(err),
+          }),
+          'prism'
+        );
+      });
+  }
+
   function deliverScreenToSubscriber(
     sub: SseClient,
     readResult: ScreenReadResult,
@@ -1540,6 +1645,13 @@ export function createBridgeServer(
       effectiveSurface === rawScreen.surfaceRef &&
       effectiveHash === rawScreen.hash
     ) {
+      const targetPaneWidth = rawScreen.paneWidth ?? null;
+      if (
+        sub.wantPrism &&
+        (sub.lastPrismHash !== rawScreen.hash || sub.lastPrismPaneWidth !== targetPaneWidth)
+      ) {
+        deliverPrismToSubscriber(sub, rawScreen, rev, false);
+      }
       return;
     }
 
@@ -1564,6 +1676,9 @@ export function createBridgeServer(
           lines: linesArr,
         },
       };
+      if (sub.wantPrism) {
+        deliverPrismToSubscriber(sub, rawScreen, rev, forceFull);
+      }
       return;
     }
 
@@ -1593,6 +1708,9 @@ export function createBridgeServer(
         metrics.screenDeltasSent += 1;
         metrics.screenBytesSent += Buffer.byteLength(frame, 'utf8');
         writeRawSse(sub, frame, 'screen');
+        if (sub.wantPrism) {
+          deliverPrismToSubscriber(sub, rawScreen, rev, false);
+        }
         return;
       }
     }
@@ -1605,6 +1723,9 @@ export function createBridgeServer(
     metrics.screenFullSent += 1;
     metrics.screenBytesSent += Buffer.byteLength(frame, 'utf8');
     writeRawSse(sub, frame, 'screen');
+    if (sub.wantPrism) {
+      deliverPrismToSubscriber(sub, rawScreen, rev, forceFull);
+    }
   }
 
   async function readScreenSingleFlight(
@@ -1635,11 +1756,17 @@ export function createBridgeServer(
           scheduleStateBroadcast();
         }
         if (rev > st.lastRev) {
+          const prevPaneWidth = st.lastSnapshot?.paneWidth;
+          const geometryChanged =
+            rawScreen.paneWidth !== undefined && prevPaneWidth !== rawScreen.paneWidth;
           const changed = st.lastHash !== undefined && st.lastHash !== rawScreen.hash;
+          if (geometryChanged) {
+            termprism.setSurfaceGeometry(rawScreen.surfaceRef, rawScreen.paneWidth ?? null);
+          }
           st.lastRev = rev;
           st.lastSnapshot = { ...rawScreen, rev, epoch: bridgeEpoch };
           st.lastLines = linesArr;
-          if (st.lastHash === rawScreen.hash) {
+          if (st.lastHash === rawScreen.hash && !geometryChanged) {
             st.unchangedCount++;
           } else {
             st.lastHash = rawScreen.hash;
@@ -2136,6 +2263,7 @@ export function createBridgeServer(
           authCode: auth.code,
           tailscaleUser: auth.tailscaleUser,
           caffeinate: auth.authorized ? caffeinate.getState() : undefined,
+          termprism: auth.authorized ? termprism.getStatus() : undefined,
           health,
         },
         extraHeaders
@@ -2202,6 +2330,29 @@ export function createBridgeServer(
           return;
         }
 
+        // Allow a reconnecting mobile tab to immediately evict its own dead/half-open prior stream
+        // (strictly scoped to the same identity + sessionId so caps cannot be bypassed across clients).
+        const rawTabId = asNonEmptyString(url.searchParams.get('tabId'));
+        const tabId = rawTabId && rawTabId.length <= 64 ? rawTabId : undefined;
+        const replaceClientId = asNonEmptyString(url.searchParams.get('replace'));
+        const sameOwner = (existing: SseClient): boolean =>
+          existing.identity === auth.identity &&
+          (!existing.sessionId || existing.sessionId === auth.sessionId);
+
+        if (replaceClientId) {
+          const prev = sseClientsByToken.get(replaceClientId);
+          if (prev && sameOwner(prev)) {
+            dropSseClient(prev);
+          }
+        }
+        if (tabId) {
+          for (const existing of Array.from(sseClients.values())) {
+            if (existing.tabId === tabId && sameOwner(existing)) {
+              dropSseClient(existing);
+            }
+          }
+        }
+
         // Reserve SSE slot BEFORE awaiting initial state so concurrent opens cannot bypass caps
         let identityCount = pendingSseByIdentity.get(auth.identity) ?? 0;
         for (const existing of sseClients.values()) {
@@ -2237,6 +2388,7 @@ export function createBridgeServer(
         const wantBrief = url.searchParams.get('brief') !== '0';
         const wantDelta = url.searchParams.get('delta') === '1';
         const wantCmuxEvents = url.searchParams.get('events') !== '0';
+        const wantPrism = url.searchParams.get('prism') === '1';
 
         let initialState: StateSnapshot;
         try {
@@ -2273,6 +2425,8 @@ export function createBridgeServer(
           return;
         }
 
+        req.socket?.setNoDelay?.(true);
+        req.socket?.setKeepAlive?.(true, 10_000);
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache, no-transform',
@@ -2286,6 +2440,7 @@ export function createBridgeServer(
         const sub: SseClient = {
           id,
           clientId,
+          tabId,
           res,
           identity: auth.identity,
           sessionId: auth.sessionId,
@@ -2296,6 +2451,7 @@ export function createBridgeServer(
           wantBrief,
           wantDelta,
           wantCmuxEvents,
+          wantPrism,
           lastStateRevision: initialState.revision,
           lastScreenRev: 0,
           draining: false,
@@ -2321,9 +2477,12 @@ export function createBridgeServer(
             clientId,
             bridgeVersion: BRIDGE_VERSION,
             bridgeEpoch,
+            heartbeatMs: 15_000,
             authRequired: Boolean(config.bridgeToken) || config.allowedTailscaleUsers.length > 0,
             caffeinate: caffeinate.getState(),
+            termprism: termprism.getStatus(),
             delta: wantDelta,
+            prism: wantPrism,
             selectionGen,
           }),
           'event'
@@ -2396,6 +2555,11 @@ export function createBridgeServer(
         const nextLines = Number.isFinite(linesRaw)
           ? Math.max(20, Math.min(linesRaw, 1500))
           : sub.lines;
+        const nextPrism = typeof body.prism === 'boolean' ? body.prism : sub.wantPrism;
+        const sameTarget =
+          sub.surface === nextSurface &&
+          sub.workspace === nextWorkspace &&
+          sub.lines === nextLines;
         const explicitGen =
           typeof body.selectionGen === 'number' && Number.isFinite(body.selectionGen)
             ? Math.max(0, Math.floor(body.selectionGen))
@@ -2403,10 +2567,7 @@ export function createBridgeServer(
         if (
           explicitGen !== null &&
           (explicitGen < sub.selectionGen ||
-            (explicitGen === sub.selectionGen &&
-              (sub.surface !== nextSurface ||
-                sub.workspace !== nextWorkspace ||
-                sub.lines !== nextLines)))
+            (explicitGen === sub.selectionGen && !sameTarget))
         ) {
           sendJson(res, 200, {
             ok: true,
@@ -2418,9 +2579,31 @@ export function createBridgeServer(
         }
         const nextGen = explicitGen !== null ? explicitGen : sub.selectionGen + 1;
 
+        // Fast path: toggling Prism on the already-watched surface without re-reading cmux screen
+        if (sameTarget && typeof body.prism === 'boolean' && nextPrism !== sub.wantPrism) {
+          sub.wantPrism = nextPrism;
+          sub.selectionGen = nextGen;
+          if (!nextPrism) {
+            sub.pendingPrismFrame = undefined;
+          } else if (nextSurface) {
+            const st = screenStates.get(getScreenKey(nextWorkspace, nextSurface, nextLines));
+            if (st?.lastSnapshot) {
+              deliverPrismToSubscriber(sub, st.lastSnapshot, st.lastRev, true);
+            }
+          }
+          sendJson(res, 200, {
+            ok: true,
+            bridgeEpoch,
+            selectionGen: nextGen,
+            prism: sub.wantPrism,
+          });
+          return;
+        }
+
         sub.workspace = nextWorkspace;
         sub.surface = nextSurface;
         sub.lines = nextLines;
+        sub.wantPrism = nextPrism;
         if (nextWorkspace) {
           markWorkspaceSeen(nextWorkspace);
         }
@@ -2429,7 +2612,12 @@ export function createBridgeServer(
         sub.lastScreenHash = undefined;
         sub.lastScreenRev = 0;
         sub.lastScreenLines = undefined;
+        sub.lastPrismSurface = undefined;
+        sub.lastPrismHash = undefined;
+        sub.lastPrismPaneWidth = undefined;
+        sub.lastPrismRev = undefined;
         sub.pendingScreen = undefined;
+        sub.pendingPrismFrame = undefined;
         metrics.selectSwitches += 1;
 
         pruneUnusedWatchers();
@@ -2502,6 +2690,66 @@ export function createBridgeServer(
           ...(wantBrief ? { brief: getCachedBrief(rawScreen, workspace) } : {}),
         };
         sendJson(res, 200, responseScreen);
+        return;
+      }
+
+      if (pathname === '/api/termprism/status' && method === 'GET') {
+        sendJson(res, 200, {
+          ok: true,
+          ...termprism.getStatus(),
+        });
+        return;
+      }
+
+      if (pathname === '/api/termprism/setup' && method === 'POST') {
+        try {
+          const status = await termprism.ensureInstalled();
+          sendJson(res, 200, {
+            ok: true,
+            ...status,
+          });
+        } catch (err) {
+          sendJson(res, 502, {
+            ok: false,
+            error: err instanceof Error ? err.message : 'Failed to download TermPrism assets',
+            ...termprism.getStatus(),
+          });
+        }
+        return;
+      }
+
+      if (pathname === '/api/termprism/parse' && method === 'POST') {
+        const body = await readJsonBody(req);
+        if (typeof body.text !== 'string') {
+          sendJson(res, 400, { ok: false, error: 'Missing required string field: text' });
+          return;
+        }
+        const status = termprism.getStatus();
+        if (!status.available) {
+          sendJson(res, 503, {
+            ok: false,
+            code: 'termprism_unavailable',
+            error: 'TermPrism assets are not installed yet.',
+            status,
+          });
+          return;
+        }
+        const surface = asNonEmptyString(body.surface) ?? '_adhoc';
+        const hash = asNonEmptyString(body.hash);
+        const paneWidth =
+          typeof body.paneWidth === 'number' && Number.isFinite(body.paneWidth)
+            ? body.paneWidth
+            : body.paneWidth === null
+              ? null
+              : undefined;
+        const parsed = await termprism.parseSurface(surface, body.text, {
+          hash,
+          ...(paneWidth !== undefined ? { paneWidth } : {}),
+        });
+        sendJson(res, 200, {
+          ok: true,
+          ...parsed,
+        });
         return;
       }
 
@@ -2861,10 +3109,11 @@ export function createBridgeServer(
 
       keepAliveTimer = setInterval(() => {
         sessions.prune();
+        const pingFrame = formatSseFrame('ping', { ts: Date.now() });
         for (const sub of Array.from(sseClients.values())) {
-          writeRawSse(sub, ': keepalive\n\n', 'keepalive');
+          writeRawSse(sub, pingFrame, 'keepalive');
         }
-      }, 20_000);
+      }, 15_000);
       keepAliveTimer.unref?.();
 
       const addr = server.address();
@@ -2907,7 +3156,11 @@ export function createBridgeServer(
         sessions.clear();
 
         sharedProcessLimiter.cancelPending('Bridge shutting down');
-        await Promise.allSettled([client.dispose?.(), disposeGitProcesses()]);
+        await Promise.allSettled([
+          client.dispose?.(),
+          disposeGitProcesses(),
+          termprism.dispose(),
+        ]);
 
         if (server.listening) {
           await new Promise<void>((resolve) => {

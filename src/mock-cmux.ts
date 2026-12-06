@@ -77,6 +77,8 @@ export class MockCmuxClient implements CmuxClient {
             ref: 'surface:1',
             title: 'claude — api-refactor',
             type: 'terminal',
+            columns: 120,
+            rows: 36,
             selected: true,
             focused: true,
             paneRef: 'pane:1',
@@ -87,6 +89,8 @@ export class MockCmuxClient implements CmuxClient {
             ref: 'surface:2',
             title: 'shell',
             type: 'terminal',
+            columns: 100,
+            rows: 36,
             selected: false,
             focused: false,
             paneRef: 'pane:2',
@@ -134,6 +138,8 @@ export class MockCmuxClient implements CmuxClient {
             ref: 'surface:3',
             title: 'codex — mobile-pwa',
             type: 'terminal',
+            columns: 120,
+            rows: 36,
             selected: true,
             focused: true,
             paneRef: 'pane:3',
@@ -191,16 +197,40 @@ export class MockCmuxClient implements CmuxClient {
     ]);
   }
 
-  private emit(name: string, category = 'mock'): void {
+  private emit(
+    name: string,
+    category = 'mock',
+    target?: { workspaceRef?: string; surfaceRef?: string }
+  ): void {
     const frame: CmuxEventFrame = {
       seq: this.seq++,
       name,
       category,
+      ...(target?.workspaceRef ? { workspaceRef: target.workspaceRef } : {}),
+      ...(target?.surfaceRef ? { surfaceRef: target.surfaceRef } : {}),
       receivedAt: new Date().toISOString(),
     };
     for (const listener of this.listeners) {
       listener(frame);
     }
+  }
+
+  resizeSurface(surfaceRef: string, columns: number, rows?: number): void {
+    for (const ws of this.workspaces) {
+      const surf = ws.surfaces.find((s) => s.ref === surfaceRef);
+      if (surf) {
+        surf.columns = Math.round(columns);
+        if (typeof rows === 'number' && rows > 0) surf.rows = Math.round(rows);
+        this.emit('pane.resized', 'pane', { workspaceRef: ws.ref, surfaceRef: surf.ref });
+        return;
+      }
+    }
+  }
+
+  setScreenText(surfaceRef: string, text: string): void {
+    this.screens.set(surfaceRef, trimMockScreen(text));
+    const ws = this.workspaces.find((w) => w.surfaces.some((s) => s.ref === surfaceRef));
+    this.emit('surface.output', 'surface', { workspaceRef: ws?.ref, surfaceRef });
   }
 
   async getHealth(): Promise<HealthStatus> {
@@ -239,11 +269,23 @@ export class MockCmuxClient implements CmuxClient {
     const split = rawText.split('\n');
     const truncated = split.length > requestedLines;
     const text = truncated ? split.slice(-requestedLines).join('\n') : rawText;
+    let paneWidth: number | undefined;
+    let paneHeight: number | undefined;
+    for (const ws of this.workspaces) {
+      const surf = ws.surfaces.find((s) => s.ref === params.surface);
+      if (surf) {
+        paneWidth = surf.columns;
+        paneHeight = surf.rows;
+        break;
+      }
+    }
     return {
       workspaceRef: params.workspace,
       surfaceRef: params.surface,
       text,
       lines: requestedLines,
+      ...(paneWidth ? { paneWidth } : {}),
+      ...(paneHeight ? { paneHeight } : {}),
       truncated,
       fetchedAt: new Date().toISOString(),
       hash: hashText(text),
@@ -321,6 +363,8 @@ export class MockCmuxClient implements CmuxClient {
           ref: surfRef,
           title: options.command || 'shell',
           type: 'terminal',
+          columns: 120,
+          rows: 36,
           selected: true,
           focused: true,
           paneRef: `pane:${this.nextSurfaceNum}`,

@@ -1,7 +1,8 @@
 const $ = (id) => document.getElementById(id);
 
-const UI_VERSION = 'v28';
+const UI_VERSION = 'v29';
 const VALID_THEMES = ['light', 'dark'];
+const VALID_RENDER_MODES = ['classic', 'prism'];
 const THEME_COLORS = {
   light: '#f5f7fb',
   dark: '#0b0f17',
@@ -11,7 +12,19 @@ const HIGHLIGHT_CACHE_MAX = 1500;
 const highlightLineCache = new Map();
 const SURFACE_SCREEN_CACHE_MAX = 24;
 const surfaceScreenCache = new Map();
+const SURFACE_PRISM_CACHE_MAX = 24;
+const surfacePrismCache = new Map();
+const prismDetailsState = new Map();
 const SNAPSHOT_CACHE_KEY = 'cmux_last_snapshot_v1';
+const TAB_ID =
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID().replace(/-/g, '').slice(0, 16)
+    : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+const SSE_CONNECT_TIMEOUT_STEPS_MS = [8000, 12000, 15000];
+const SSE_READY_AFTER_OPEN_TIMEOUT_MS = 8000;
+const SSE_LIVENESS_MIN_MS = 35000;
+const HEALTH_PROBE_TIMEOUT_MS = 8000;
+const SELECT_REQUEST_TIMEOUT_MS = 8000;
 
 const TERMINAL_LOADING_QUIPS = [
   'Tuning into the PTY…',
@@ -40,6 +53,11 @@ const appState = {
   selectionGen: 0,
   sseGen: 0,
   sseClientId: null,
+  lastSseClientId: null,
+  sseConnectTimer: null,
+  sseLivenessTimer: null,
+  sseHeartbeatMs: null,
+  reconnectAttempt: 0,
   bridgeVersion: null,
   bridgeVersionObserved: false,
   bridgeEpoch: null,
@@ -89,13 +107,45 @@ const appState = {
   theme: VALID_THEMES.includes(localStorage.getItem('cmux_theme'))
     ? localStorage.getItem('cmux_theme')
     : 'light',
+  renderMode: VALID_RENDER_MODES.includes(localStorage.getItem('cmux_render_mode'))
+    ? localStorage.getItem('cmux_render_mode')
+    : 'classic',
+  termprismStatus: null,
+  prismBusy: false,
+  prismParseAbortController: null,
+  lastPrismRev: 0,
+  lastPrismSurface: null,
+  lastPrismHash: null,
+  prismShowingPlaceholder: false,
   eventSource: null,
   reconnectTimer: null,
   healthProbeInFlight: false,
+  healthProbeAbortController: null,
   toastTimer: null,
   resyncInFlight: false,
   connectionStatus: 'idle',
   connectionText: 'Connecting',
+  connectionRendered: false,
+};
+
+const CONN_LOG_MAX = 32;
+const connTelem = {
+  phase: 'idle',
+  phaseSince: Date.now(),
+  attempt: 0,
+  connectStartedAt: null,
+  connectTimeoutAt: null,
+  openedAt: null,
+  readyAt: null,
+  lastReadyMs: null,
+  lastPingAt: null,
+  lastHealthStatus: null,
+  lastHealthMs: null,
+  nextRetryAt: null,
+  lastReason: '',
+  events: [],
+  tickTimer: null,
+  manualProbeInFlight: false,
 };
 
 const els = {
@@ -116,6 +166,16 @@ const els = {
   wsCmdInput: $('ws-cmd-input'),
   newWsError: $('new-ws-error'),
   newWsSubmitBtn: $('new-ws-submit-btn'),
+  connDiagOverlay: $('conn-diag-overlay'),
+  connDiagDot: $('conn-diag-dot'),
+  connDiagSub: $('conn-diag-sub'),
+  connDiagGrid: $('conn-diag-grid'),
+  connDiagCount: $('conn-diag-count'),
+  connDiagLog: $('conn-diag-log'),
+  closeConnDiag: $('close-conn-diag'),
+  connDiagProbeBtn: $('conn-diag-probe-btn'),
+  connDiagCopyBtn: $('conn-diag-copy-btn'),
+  connDiagRetryBtn: $('conn-diag-retry-btn'),
 
   deckView: $('deck-view'),
   deckScroll: $('deck-scroll'),
@@ -131,6 +191,7 @@ const els = {
   themeIcon: $('theme-icon'),
   refreshBtn: $('refresh-btn'),
   logoutBtn: $('logout-btn'),
+  brandConnDot: $('brand-conn-dot'),
   connPill: $('conn-pill'),
   connText: $('conn-text'),
   teamSummary: $('team-summary'),
@@ -159,12 +220,15 @@ const els = {
   surfaceStrip: $('surface-strip'),
   surfaceWarningBanner: $('surface-warning-banner'),
   rawKeysStrip: document.querySelector('.raw-keys-strip'),
+  renderModeToggle: $('render-mode-toggle'),
+  prismModeSpinner: $('prism-mode-spinner'),
 
   terminalPtr: $('terminal-ptr'),
   terminalPtrBottom: $('terminal-ptr-bottom'),
   fontHud: $('font-hud'),
   terminalScroll: $('terminal-scroll'),
   terminalOutput: $('terminal-output'),
+  prismOutput: $('prism-output'),
   jumpBottomBtn: $('jump-bottom-btn'),
 
   composerStatus: $('composer-status'),
@@ -205,8 +269,15 @@ function applyTheme(theme) {
 function applyTermFontSizeToElement(sizePx) {
   if (appState.lastAppliedTermFontSize === sizePx) return;
   appState.lastAppliedTermFontSize = sizePx;
+  const val = `${sizePx}px`;
+  if (els.terminalScroll) {
+    els.terminalScroll.style.setProperty('--term-font-size', val);
+  }
   if (els.terminalOutput) {
-    els.terminalOutput.style.setProperty('--term-font-size', `${sizePx}px`);
+    els.terminalOutput.style.setProperty('--term-font-size', val);
+  }
+  if (els.prismOutput) {
+    els.prismOutput.style.setProperty('--term-font-size', val);
   }
 }
 
@@ -282,11 +353,393 @@ function isSessionLive() {
 
 function isConnectionBreathing(status, text) {
   if (status === 'ok' && text === 'Live') return false;
-  if (status === 'warn') return true; // Reconnecting, Stale
-  return text === 'Connecting' || text === 'Syncing' || text === 'Reconnecting';
+  if (status === 'warn') return true;
+  if (status === 'idle') {
+    return text !== 'Locked' && text !== 'Paused' && text !== 'Offline';
+  }
+  return false;
+}
+
+function formatConnTs(ts) {
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  const tenth = Math.floor(d.getMilliseconds() / 100);
+  return `${hh}:${mm}:${ss}.${tenth}`;
+}
+
+function formatDurationShort(ms) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return '—';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const sec = ms / 1000;
+  if (sec < 60) return `${sec.toFixed(1)}s`;
+  const m = Math.floor(sec / 60);
+  const s = Math.round(sec % 60);
+  return `${m}m ${s}s`;
+}
+
+function isConnDiagOpen() {
+  return Boolean(els.connDiagOverlay && !els.connDiagOverlay.classList.contains('hidden'));
+}
+
+function recordConnEvent(tag, msg, tone = 'info') {
+  connTelem.events.push({ ts: Date.now(), tag, msg, tone });
+  if (connTelem.events.length > CONN_LOG_MAX) {
+    connTelem.events.splice(0, connTelem.events.length - CONN_LOG_MAX);
+  }
+  if (isConnDiagOpen()) {
+    renderConnDiagModal();
+  }
+}
+
+function getConnPillLabel() {
+  const now = Date.now();
+  const elapsedSec = Math.max(0, Math.floor((now - connTelem.phaseSince) / 1000));
+  switch (connTelem.phase) {
+    case 'opening': {
+      const n = Math.max(1, connTelem.attempt);
+      if (n <= 1) return elapsedSec >= 1 ? `Connecting ${elapsedSec}s` : 'Connecting';
+      return elapsedSec >= 1 ? `Try #${n} · ${elapsedSec}s` : `Try #${n}`;
+    }
+    case 'open_wait_ready':
+      return elapsedSec >= 1 ? `Opened ${elapsedSec}s` : 'Opened';
+    case 'probing':
+      return elapsedSec >= 1 ? `Checking ${elapsedSec}s` : 'Checking';
+    case 'backoff': {
+      const remSec = connTelem.nextRetryAt
+        ? Math.max(1, Math.ceil((connTelem.nextRetryAt - now) / 1000))
+        : 1;
+      return `Retry ${remSec}s`;
+    }
+    case 'syncing':
+      return 'Syncing';
+    case 'offline':
+      return 'Offline';
+    case 'live':
+      return 'Live';
+    case 'paused':
+      return 'Paused';
+    case 'locked':
+      return 'Locked';
+    case 'forbidden':
+      return 'Forbidden';
+    case 'stale':
+      return 'Stale';
+    default:
+      return appState.connectionText || 'Connecting';
+  }
+}
+
+function getConnDetailLine(includeReason = true) {
+  const now = Date.now();
+  const elapsedSec = Math.max(0, Math.floor((now - connTelem.phaseSince) / 1000));
+  const reasonSuffix = includeReason && connTelem.lastReason ? ` · ${connTelem.lastReason}` : '';
+  switch (connTelem.phase) {
+    case 'opening': {
+      const n = Math.max(1, connTelem.attempt);
+      const t = elapsedSec >= 1 ? ` (${elapsedSec}s)` : '';
+      return n <= 1
+        ? `Connecting to Mac${t}…`
+        : `Opening stream #${n}${t}${reasonSuffix}`;
+    }
+    case 'open_wait_ready':
+      return `HTTP 200 opened — waiting for ready (${elapsedSec}s)…`;
+    case 'probing':
+      return `Checking /api/health (${elapsedSec}s)…${reasonSuffix}`;
+    case 'backoff': {
+      const remSec = connTelem.nextRetryAt
+        ? Math.max(1, Math.ceil((connTelem.nextRetryAt - now) / 1000))
+        : 1;
+      return `Retrying in ${remSec}s (#${connTelem.attempt + 1})${reasonSuffix}`;
+    }
+    case 'syncing':
+      return connTelem.lastReadyMs !== null
+        ? `Connected (${connTelem.lastReadyMs}ms) — syncing state…`
+        : 'Syncing live state…';
+    case 'offline':
+      return 'Device offline — waiting for network…';
+    case 'locked':
+      return 'Session locked — sign in to continue';
+    case 'forbidden':
+      return 'Access denied by Tailscale allowlist';
+    case 'stale':
+      return 'Bridge reachable, cmux stale — waiting for Live sync…';
+    case 'paused':
+      return 'Paused while in background';
+    default:
+      return '';
+  }
+}
+
+function syncConnTelemTicker() {
+  const activePhase =
+    connTelem.phase === 'opening' ||
+    connTelem.phase === 'open_wait_ready' ||
+    connTelem.phase === 'probing' ||
+    connTelem.phase === 'backoff' ||
+    connTelem.phase === 'syncing';
+  const needTicker = !document.hidden && (activePhase || isConnDiagOpen());
+  if (needTicker && !connTelem.tickTimer) {
+    connTelem.tickTimer = setInterval(() => {
+      if (document.hidden && !isConnDiagOpen()) {
+        syncConnTelemTicker();
+        return;
+      }
+      refreshConnTelemetryUI();
+    }, 500);
+  } else if (!needTicker && connTelem.tickTimer) {
+    clearInterval(connTelem.tickTimer);
+    connTelem.tickTimer = null;
+  }
+}
+
+function refreshConnTelemetryUI() {
+  const phase = connTelem.phase;
+  if (phase === 'opening') {
+    const tone = connTelem.attempt > 1 ? 'warn' : 'idle';
+    setConnection(tone, getConnPillLabel());
+  } else if (phase === 'open_wait_ready' || phase === 'syncing') {
+    setConnection('idle', getConnPillLabel());
+  } else if (phase === 'probing' || phase === 'backoff') {
+    setConnection('warn', getConnPillLabel());
+  } else if (phase === 'offline') {
+    setConnection('error', 'Offline');
+  }
+
+  if (!appState.snapshot && els.deckLoading && els.deckLoadingText) {
+    const line = getConnDetailLine();
+    if (line) els.deckLoadingText.textContent = line;
+  }
+  if (appState.selectedSurface && !isSessionLive()) {
+    syncControlLockState();
+  }
+  if (isConnDiagOpen()) {
+    renderConnDiagModal();
+  }
+}
+
+function setConnPhase(phase, opts = {}) {
+  connTelem.phase = phase;
+  connTelem.phaseSince = Date.now();
+  if (opts.reason !== undefined) connTelem.lastReason = opts.reason;
+  if (opts.nextRetryAt !== undefined) connTelem.nextRetryAt = opts.nextRetryAt;
+  if (opts.connectTimeoutAt !== undefined) connTelem.connectTimeoutAt = opts.connectTimeoutAt;
+  syncConnTelemTicker();
+  refreshConnTelemetryUI();
+}
+
+function renderConnDiagModal() {
+  if (!isConnDiagOpen()) return;
+  const now = Date.now();
+  if (els.connDiagDot) {
+    els.connDiagDot.className = `dot dot-${appState.connectionStatus}`;
+  }
+  if (els.connDiagSub) {
+    const elapsedMs = Math.max(0, now - connTelem.phaseSince);
+    const elapsedSec = Math.floor(elapsedMs / 1000);
+    const liveElapsed = elapsedMs >= 1000 ? formatDurationShort(elapsedMs) : '0s';
+    const pingText = connTelem.lastPingAt
+      ? ` · last ping ${Math.max(0, Math.floor((now - connTelem.lastPingAt) / 1000))}s ago`
+      : '';
+    if (isSessionLive()) {
+      els.connDiagSub.textContent = `Live for ${liveElapsed}${pingText}`;
+    } else {
+      const pill = getConnPillLabel();
+      els.connDiagSub.textContent = /\d+s$/.test(pill) ? pill : `${pill} · ${elapsedSec}s`;
+    }
+  }
+
+  const net = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+  const netType = net?.effectiveType || net?.type || '';
+  const netPrefix = `${navigator.onLine ? 'Online' : 'Offline'}${netType ? ` (${netType})` : ''}`;
+  const netHtml = `${escapeHtml(netPrefix)} · <span class="conn-diag-host">${escapeHtml(window.location.host)}</span>`;
+  const hbLabel = appState.sseHeartbeatMs
+    ? connTelem.lastPingAt
+      ? `${Math.max(0, Math.floor((now - connTelem.lastPingAt) / 1000))}s ago (every ${Math.round(appState.sseHeartbeatMs / 1000)}s)`
+      : `waiting (every ${Math.round(appState.sseHeartbeatMs / 1000)}s)`
+    : '—';
+  const healthLabel = connTelem.lastHealthStatus
+    ? `${connTelem.lastHealthStatus}${connTelem.lastHealthMs !== null ? ` (${connTelem.lastHealthMs}ms)` : ''}`
+    : '—';
+  const phaseDetail = getConnDetailLine(false) || (isSessionLive() ? 'Connected & receiving live events' : connTelem.phase);
+  const streamLabel = [
+    appState.sseClientId ? `id=${appState.sseClientId.slice(0, 8)}` : 'no stream',
+    `tab=${TAB_ID.slice(0, 6)}`,
+    appState.bridgeVersion || UI_VERSION,
+  ].join(' · ');
+
+  const rows = [
+    {
+      k: 'Status',
+      v: phaseDetail,
+      cls: isSessionLive() ? 'is-ok' : appState.connectionStatus === 'error' ? 'is-err' : appState.connectionStatus === 'warn' ? 'is-warn' : '',
+    },
+    {
+      k: 'Last issue',
+      v: connTelem.lastReason || 'None',
+      cls: connTelem.lastReason ? 'is-warn' : '',
+    },
+    {
+      k: 'Last handshake',
+      v: connTelem.lastReadyMs !== null ? `${connTelem.lastReadyMs}ms` : '—',
+      cls: '',
+    },
+    {
+      k: 'Health probe',
+      v: healthLabel,
+      cls: '',
+    },
+    {
+      k: 'Heartbeat',
+      v: hbLabel,
+      cls: '',
+    },
+    {
+      k: 'Network',
+      html: netHtml,
+      cls: navigator.onLine ? '' : 'is-err',
+    },
+    {
+      k: 'Stream',
+      v: streamLabel,
+      cls: '',
+    },
+  ];
+
+  if (els.connDiagGrid) {
+    els.connDiagGrid.innerHTML = rows
+      .map(
+        (r) =>
+          `<div class="conn-diag-row"><span class="conn-diag-k">${escapeHtml(r.k)}</span><span class="conn-diag-v${r.cls ? ` ${r.cls}` : ''}">${r.html !== undefined ? r.html : escapeHtml(r.v)}</span></div>`
+      )
+      .join('');
+  }
+
+  if (els.connDiagCount) {
+    els.connDiagCount.textContent = String(connTelem.events.length);
+  }
+  if (els.connDiagLog) {
+    if (connTelem.events.length === 0) {
+      els.connDiagLog.innerHTML = '<div class="muted">No events recorded yet.</div>';
+    } else {
+      const items = [...connTelem.events].reverse();
+      els.connDiagLog.innerHTML = items
+        .map((ev) => {
+          const toneCls =
+            ev.tone === 'ok' ? ' is-ok' : ev.tone === 'warn' ? ' is-warn' : ev.tone === 'err' ? ' is-err' : '';
+          return `<div class="conn-diag-entry"><span class="conn-diag-ts">${escapeHtml(formatConnTs(ev.ts))}</span><span class="conn-diag-tag${toneCls}">${escapeHtml(ev.tag)}</span><span class="conn-diag-msg">${escapeHtml(ev.msg)}</span></div>`;
+        })
+        .join('');
+    }
+  }
+}
+
+function openConnDiagModal() {
+  if (!els.connDiagOverlay) return;
+  els.connDiagOverlay.classList.remove('hidden');
+  syncConnTelemTicker();
+  renderConnDiagModal();
+}
+
+function closeConnDiagModal() {
+  if (!els.connDiagOverlay) return;
+  els.connDiagOverlay.classList.add('hidden');
+  syncConnTelemTicker();
+}
+
+async function runManualHealthProbe() {
+  if (connTelem.manualProbeInFlight) return;
+  connTelem.manualProbeInFlight = true;
+  if (els.connDiagProbeBtn) {
+    els.connDiagProbeBtn.disabled = true;
+    els.connDiagProbeBtn.textContent = 'Testing…';
+  }
+  const startedAt = Date.now();
+  const ac = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    ac.abort();
+  }, HEALTH_PROBE_TIMEOUT_MS);
+  recordConnEvent('probe', `Manual /api/health (${HEALTH_PROBE_TIMEOUT_MS / 1000}s limit)`);
+  try {
+    const res = await fetch(`/api/health?_t=${Date.now()}`, {
+      cache: 'no-store',
+      credentials: 'same-origin',
+      signal: ac.signal,
+    });
+    const rtt = Date.now() - startedAt;
+    const data = await res.json().catch(() => ({}));
+    const statusText = `HTTP ${res.status}${data.cmuxReachable === false ? ' (cmux offline)' : ''}`;
+    connTelem.lastHealthStatus = statusText;
+    connTelem.lastHealthMs = rtt;
+    recordConnEvent(
+      'probe',
+      `${statusText} in ${rtt}ms${data.bridgeVersion ? ` (${data.bridgeVersion})` : ''}`,
+      res.ok ? 'ok' : 'warn'
+    );
+    showToast(`Health ${res.status} in ${rtt}ms`);
+  } catch (err) {
+    const rtt = Date.now() - startedAt;
+    const msg = timedOut
+      ? `Timeout (${Math.round(HEALTH_PROBE_TIMEOUT_MS / 1000)}s)`
+      : err?.message || 'Network error';
+    connTelem.lastHealthStatus = msg;
+    connTelem.lastHealthMs = rtt;
+    recordConnEvent('probe', `Failed in ${rtt}ms: ${msg}`, 'err');
+    showToast(`Health failed: ${msg}`, 'warn');
+  } finally {
+    clearTimeout(timer);
+    connTelem.manualProbeInFlight = false;
+    if (els.connDiagProbeBtn) {
+      els.connDiagProbeBtn.disabled = false;
+      els.connDiagProbeBtn.textContent = 'Test Health';
+    }
+    if (isConnDiagOpen()) renderConnDiagModal();
+  }
+}
+
+async function copyConnDiagLog() {
+  const lines = [
+    `Relay Connection Diagnostics (${new Date().toISOString()})`,
+    `Host: ${window.location.host} | UI: ${UI_VERSION} | Bridge: ${appState.bridgeVersion || '?'}`,
+    `Phase: ${connTelem.phase} (${appState.connectionText}) | Attempt: ${connTelem.attempt} | Online: ${navigator.onLine}`,
+    `Last issue: ${connTelem.lastReason || 'none'}`,
+    `Last handshake: ${connTelem.lastReadyMs !== null ? `${connTelem.lastReadyMs}ms` : 'n/a'} | Last health: ${connTelem.lastHealthStatus || 'n/a'} (${connTelem.lastHealthMs ?? 'n/a'}ms)`,
+    `Stream: id=${appState.sseClientId || 'none'} tab=${TAB_ID}`,
+    '--- Events ---',
+    ...connTelem.events.map((ev) => `${formatConnTs(ev.ts)} [${ev.tag}] ${ev.msg}`),
+  ];
+  const text = lines.join('\n');
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    }
+    showToast('Diagnostics copied');
+  } catch {
+    showToast('Could not copy log', 'warn');
+  }
 }
 
 function setConnection(status, text) {
+  if (
+    appState.connectionRendered &&
+    appState.connectionStatus === status &&
+    appState.connectionText === text
+  ) {
+    return;
+  }
+  appState.connectionRendered = true;
   appState.connectionStatus = status;
   appState.connectionText = text;
   const breathing = isConnectionBreathing(status, text);
@@ -296,27 +749,36 @@ function setConnection(status, text) {
   els.connText.textContent = text;
   els.connPill.classList.toggle('is-connecting', breathing);
   els.connPill.classList.toggle('is-connecting-warn', breathing && warnTone);
+  if (els.brandConnDot) {
+    els.brandConnDot.className = `brand-conn-dot dot dot-${status}`;
+    els.brandConnDot.classList.toggle('is-connecting', breathing);
+    els.brandConnDot.classList.toggle('is-connecting-warn', breathing && warnTone);
+  }
   if (els.deckView) {
     els.deckView.classList.toggle('deck-offline', !isSessionLive());
     els.deckView.classList.toggle('deck-connecting', breathing);
     els.deckView.classList.toggle('deck-connecting-warn', breathing && warnTone);
   }
   if (!appState.snapshot && els.deckLoading && els.deckLoadingText) {
-    if (status === 'error') {
+    const detailLine = getConnDetailLine();
+    if (detailLine) {
+      els.deckLoadingText.textContent = detailLine;
+    } else if (status === 'error') {
       els.deckLoadingText.textContent =
         text === 'Forbidden'
           ? 'Access denied by Tailscale allowlist'
           : 'Mac offline — retrying connection…';
     } else if (text === 'Locked') {
       els.deckLoadingText.textContent = 'Sign in to connect to your Mac…';
-    } else if (text === 'Reconnecting') {
-      els.deckLoadingText.textContent = 'Reconnecting to your Mac…';
     } else {
       els.deckLoadingText.textContent = 'Connecting to your Mac…';
     }
   }
   if (appState.selectedSurface) {
     syncControlLockState();
+  }
+  if (isConnDiagOpen()) {
+    renderConnDiagModal();
   }
 }
 
@@ -804,6 +1266,7 @@ function getControlLockInfo() {
 
   if (!isSessionLive()) {
     const label = appState.connectionText || 'Offline';
+    const telemDetail = getConnDetailLine();
     if (appState.connectionStatus === 'error') {
       return {
         locked: true,
@@ -812,7 +1275,7 @@ function getControlLockInfo() {
         spinner: false,
         dotClass: 'dot-error',
         shortLabel: label,
-        detailText: 'Mac offline — controls paused',
+        detailText: telemDetail || 'Mac offline — controls paused',
         toastText: 'Mac is offline — reconnect cmux to send input',
       };
     }
@@ -824,7 +1287,7 @@ function getControlLockInfo() {
         spinner: true,
         dotClass: 'dot-warn',
         shortLabel: label,
-        detailText: 'Connection stale — waiting for Live sync…',
+        detailText: telemDetail || 'Connection stale — waiting for Live sync…',
         toastText: 'Connection is stale — waiting for Live sync',
       };
     }
@@ -832,10 +1295,10 @@ function getControlLockInfo() {
       locked: true,
       sending: false,
       tone: 'info',
-      spinner: label !== 'Locked',
+      spinner: label !== 'Locked' && label !== 'Paused',
       dotClass: 'dot-idle',
       shortLabel: label,
-      detailText: label === 'Locked' ? 'Session locked — sign in to continue' : 'Reconnecting to Mac…',
+      detailText: telemDetail || (label === 'Locked' ? 'Session locked — sign in to continue' : 'Reconnecting to Mac…'),
       toastText: label === 'Locked' ? 'Sign in to continue' : 'Reconnecting to Mac — wait for Live sync',
     };
   }
@@ -1005,7 +1468,7 @@ function renderTeamPulse(workspaces) {
   els.teamSummary.textContent = parts.join(' · ');
 
   if (appState.lastSyncAt) {
-    els.telemSync.textContent = `Synced ${formatClock(appState.lastSyncAt)}`;
+    els.telemSync.textContent = formatClock(appState.lastSyncAt);
   }
 }
 
@@ -1644,7 +2107,21 @@ function renderSnapshot(snapshot, options = {}) {
   renderHealthBanner(snapshot);
   renderCaffeinateButton(snapshot.caffeinate);
   if (!fromCache && snapshot.health?.cmuxReachable && !snapshot.staleSince) {
+    if (connTelem.phase !== 'live') {
+      const snapDelta = connTelem.readyAt ? Date.now() - connTelem.readyAt : null;
+      recordConnEvent(
+        'live',
+        snapDelta !== null ? `First snapshot received (+${snapDelta}ms)` : 'Live snapshot received',
+        'ok'
+      );
+      connTelem.lastReason = '';
+      setConnPhase('live');
+    }
     setConnection('ok', 'Live');
+  } else if (!fromCache && snapshot.staleSince && connTelem.phase !== 'stale') {
+    const why = snapshot.health?.error || 'cmux socket stale';
+    recordConnEvent('stale', why, 'warn');
+    setConnPhase('stale', { reason: why });
   }
   if (!fromCache) {
     syncAppBadge(snapshot.badgeCount ?? 0);
@@ -2912,6 +3389,877 @@ function scheduleTerminalCommit() {
   });
 }
 
+function cacheSurfacePrism(cacheKey, payload) {
+  if (!cacheKey || !payload) return;
+  if (surfacePrismCache.has(cacheKey)) {
+    surfacePrismCache.delete(cacheKey);
+  }
+  surfacePrismCache.set(cacheKey, payload);
+  if (surfacePrismCache.size > SURFACE_PRISM_CACHE_MAX) {
+    const oldest = surfacePrismCache.keys().next().value;
+    if (oldest !== undefined) surfacePrismCache.delete(oldest);
+  }
+}
+
+function syncRenderModeUI() {
+  const isPrism = appState.renderMode === 'prism';
+  if (els.renderModeToggle) {
+    for (const btn of els.renderModeToggle.querySelectorAll('.mode-seg-btn')) {
+      const active = btn.dataset.mode === appState.renderMode;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    }
+  }
+  if (els.prismModeSpinner) {
+    els.prismModeSpinner.classList.toggle('hidden', !appState.prismBusy);
+  }
+  if (els.terminalOutput) {
+    els.terminalOutput.classList.toggle('hidden', isPrism);
+  }
+  if (els.prismOutput) {
+    els.prismOutput.classList.toggle('hidden', !isPrism);
+  }
+  if (els.terminalScroll) {
+    els.terminalScroll.classList.toggle('is-prism-mode', isPrism);
+  }
+}
+
+function getCurrentScreenTextForPrism() {
+  if (Array.isArray(appState.terminalLines) && appState.terminalLines.length > 0) {
+    return appState.terminalLines.join('\n');
+  }
+  return appState.screenText || '';
+}
+
+const TP_PROSE_LIST_MARKER_RE = /^\s*(?:\d{1,3}[.)]|[•●▪◦‣⁃\-*])\s+/;
+const TP_PROSE_LIST_PARTS_RE = /^(\s*)(\d{1,3}[.)]|[•●▪◦‣⁃\-*])(\s+)([\s\S]*)$/;
+const TP_PROSE_LIST_LEAD_RE = /^(\s*(?:\d{1,3}[.)]|[•●▪◦‣⁃\-*])\s+)([^:\n.!?]{2,40}?)(?::(?:\s|$)|\s+[—–-]\s+)/;
+const TP_PROSE_BODY_LEAD_RE = /^([^:\n.!?]{2,40}?)(?::(?:\s|$)|\s+[—–-]\s+)/;
+const TP_ANSI_TONES = new Set(['red', 'green', 'yellow', 'blue', 'magenta', 'cyan']);
+
+function slicePrismRuns(runs, start, end) {
+  if (!Array.isArray(runs) || runs.length === 0) return [];
+  const out = [];
+  for (const r of runs) {
+    if (!r || typeof r.start !== 'number' || typeof r.end !== 'number') continue;
+    if (r.end <= start || r.start >= end) continue;
+    const s = Math.max(0, r.start - start);
+    const e = Math.min(end - start, r.end - start);
+    if (e > s) out.push({ ...r, start: s, end: e });
+  }
+  return out;
+}
+
+function renderPrismSpansHtml(text, spans, ansiStyles) {
+  const raw = typeof text === 'string' ? text : '';
+  if (!raw) return '';
+  const validSpans = Array.isArray(spans)
+    ? spans.filter((s) => s && typeof s.start === 'number' && typeof s.end === 'number' && s.end > s.start)
+    : [];
+  const validAnsi = Array.isArray(ansiStyles)
+    ? ansiStyles.filter((s) => s && typeof s.start === 'number' && typeof s.end === 'number' && s.end > s.start)
+    : [];
+  if (validSpans.length === 0 && validAnsi.length === 0) {
+    return escapeHtml(raw);
+  }
+
+  const chars = Array.from(raw);
+  const len = chars.length;
+  if (len === 0) return '';
+
+  const cuts = new Set([0, len]);
+  for (const sp of validSpans) {
+    if (sp.start < len && sp.end > 0) {
+      cuts.add(Math.max(0, Math.min(len, sp.start)));
+      cuts.add(Math.max(0, Math.min(len, sp.end)));
+    }
+  }
+  for (const st of validAnsi) {
+    if (st.start < len && st.end > 0) {
+      cuts.add(Math.max(0, Math.min(len, st.start)));
+      cuts.add(Math.max(0, Math.min(len, st.end)));
+    }
+  }
+
+  const pts = Array.from(cuts).sort((a, b) => a - b);
+  let html = '';
+  for (let i = 0; i < pts.length - 1; i++) {
+    const start = pts[i];
+    const end = pts[i + 1];
+    if (end <= start) continue;
+    const seg = chars.slice(start, end).join('');
+    const esc = escapeHtml(seg);
+
+    let sp = null;
+    for (const cand of validSpans) {
+      if (cand.start <= start && cand.end >= end) {
+        sp = cand;
+        break;
+      }
+    }
+    let st = null;
+    for (const cand of validAnsi) {
+      if (cand.start <= start && cand.end >= end) {
+        st = cand;
+        break;
+      }
+    }
+
+    const ansiCls = [];
+    if (st) {
+      if (st.tone && TP_ANSI_TONES.has(st.tone)) ansiCls.push(`tp-ansi-${st.tone}`);
+      if (st.bold) ansiCls.push('tp-ansi-bold');
+      if (st.dim) ansiCls.push('tp-ansi-dim');
+    }
+    const extra = ansiCls.length > 0 ? ` ${ansiCls.join(' ')}` : '';
+
+    if (!sp) {
+      if (ansiCls.length === 0) {
+        html += esc;
+      } else if (st.bold && !st.dim && !st.tone) {
+        html += `<strong class="tp-ansi-bold">${esc}</strong>`;
+      } else {
+        html += `<span class="${ansiCls.join(' ')}">${esc}</span>`;
+      }
+      continue;
+    }
+
+    switch (sp.type) {
+      case 'url':
+        if (/^https?:\/\//i.test(seg)) {
+          html += `<a class="tp-span tp-span-url${extra}" href="${escapeHtml(seg)}" target="_blank" rel="noopener noreferrer">${esc}</a>`;
+        } else {
+          html += `<span class="tp-span tp-span-url${extra}">${esc}</span>`;
+        }
+        break;
+      case 'path':
+        html += `<code class="tp-span tp-span-path${extra}">${esc}</code>`;
+        break;
+      case 'id':
+        html += `<code class="tp-span tp-span-id${extra}">${esc}</code>`;
+        break;
+      case 'cmd':
+        html += `<code class="tp-span tp-span-cmd${extra}">${esc}</code>`;
+        break;
+      case 'flag':
+        html += `<code class="tp-span tp-span-flag${extra}">${esc}</code>`;
+        break;
+      case 'metric':
+        html += `<span class="tp-span tp-span-metric${extra}">${esc}</span>`;
+        break;
+      case 'status_ok':
+        html += `<span class="tp-span tp-span-ok${extra}">${esc}</span>`;
+        break;
+      case 'status_err':
+        html += `<span class="tp-span tp-span-err${extra}">${esc}</span>`;
+        break;
+      case 'mention':
+        html += `<span class="tp-span tp-span-mention${extra}">${esc}</span>`;
+        break;
+      default:
+        html += extra ? `<span class="${ansiCls.join(' ')}">${esc}</span>` : esc;
+        break;
+    }
+  }
+  return html;
+}
+
+function renderPrismProseHtml(text, spans, ansiStyles, options = {}) {
+  const raw = typeof text === 'string' ? text : '';
+  const baseSpans = Array.isArray(spans) ? spans : [];
+  const baseAnsi = Array.isArray(ansiStyles) ? ansiStyles : [];
+  const hasBoldAlready = baseAnsi.some((st) => st && st.bold);
+
+  // 1. Unwrap inline Markdown **bold** markers in prose and promote to bold runs
+  if (!hasBoldAlready && raw.includes('**')) {
+    const mdBoldRe = /\*\*([^*\n]{2,80}?)\*\*/g;
+    const matches = [];
+    let m;
+    while ((m = mdBoldRe.exec(raw)) !== null) {
+      matches.push({ rawStart: m.index, rawEnd: m.index + m[0].length });
+    }
+    if (matches.length > 0) {
+      const origCps = Array.from(raw);
+      const removed = new Uint8Array(origCps.length);
+      const boldRangesRaw = [];
+      for (const mt of matches) {
+        const cpStart = Array.from(raw.slice(0, mt.rawStart)).length;
+        const cpEnd = Array.from(raw.slice(0, mt.rawEnd)).length;
+        removed[cpStart] = 1;
+        removed[cpStart + 1] = 1;
+        removed[cpEnd - 2] = 1;
+        removed[cpEnd - 1] = 1;
+        boldRangesRaw.push([cpStart + 2, cpEnd - 2]);
+      }
+      const oldToNew = new Int32Array(origCps.length + 1);
+      const cleanCps = [];
+      for (let i = 0; i < origCps.length; i++) {
+        oldToNew[i] = cleanCps.length;
+        if (!removed[i]) cleanCps.push(origCps[i]);
+      }
+      oldToNew[origCps.length] = cleanCps.length;
+      const remap = (runs) =>
+        runs
+          .map((r) => ({
+            ...r,
+            start: oldToNew[Math.min(Math.max(0, r.start), origCps.length)],
+            end: oldToNew[Math.min(Math.max(0, r.end), origCps.length)],
+          }))
+          .filter((r) => r.end > r.start);
+      const nextAnsi = remap(baseAnsi);
+      for (const [rs, re] of boldRangesRaw) {
+        const ns = oldToNew[rs];
+        const ne = oldToNew[re];
+        if (ne > ns) nextAnsi.push({ start: ns, end: ne, bold: true });
+      }
+      return renderPrismSpansHtml(cleanCps.join(''), remap(baseSpans), nextAnsi);
+    }
+  }
+
+  // 2. Auto-bold concise numbered/bullet list-item lead-ins (e.g. `Root Directory: ...`, `Title — body`)
+  if (!hasBoldAlready) {
+    if (options.isListBody) {
+      const lm = TP_PROSE_BODY_LEAD_RE.exec(raw);
+      if (lm && !/^https?:\/\//i.test(lm[1].trim())) {
+        const tLen = Array.from(lm[1]).length;
+        if (tLen >= 2) {
+          const augAnsi = [...baseAnsi, { start: 0, end: tLen, bold: true }];
+          return renderPrismSpansHtml(raw, baseSpans, augAnsi);
+        }
+      }
+    } else {
+      const lm = TP_PROSE_LIST_LEAD_RE.exec(raw);
+      if (lm && !/^https?:\/\//i.test(lm[2].trim())) {
+        const pLen = Array.from(lm[1]).length;
+        const tLen = Array.from(lm[2]).length;
+        if (tLen >= 2) {
+          const augAnsi = [...baseAnsi, { start: pLen, end: pLen + tLen, bold: true }];
+          return renderPrismSpansHtml(raw, baseSpans, augAnsi);
+        }
+      }
+    }
+  }
+
+  return renderPrismSpansHtml(raw, baseSpans, baseAnsi);
+}
+
+function computePrismIndentLevels(visible) {
+  const levels = new Array(visible.length).fill(0);
+  let i = 0;
+  while (i < visible.length) {
+    const role = visible[i]?.role || 'prose';
+    if (role !== 'prose') {
+      i++;
+      continue;
+    }
+    const runIndices = [];
+    let j = i;
+    while (j < visible.length) {
+      const r = visible[j]?.role || 'prose';
+      if (r === 'prompt' || r === 'thought' || r === 'tool_call') break;
+      if (r === 'prose') runIndices.push(j);
+      j++;
+    }
+    if (runIndices.length > 0) {
+      const indents = runIndices.map((idx) => {
+        const v = visible[idx]?.indent;
+        return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0;
+      });
+      const unique = Array.from(new Set(indents)).sort((a, b) => a - b);
+      if (unique.length > 1) {
+        const base = unique[0];
+        let minGap = Infinity;
+        for (let k = 1; k < unique.length; k++) {
+          const gap = unique[k] - unique[k - 1];
+          if (gap >= 2 && gap < minGap) minGap = gap;
+        }
+        const step = Number.isFinite(minGap) ? Math.max(2, Math.min(4, minGap)) : 2;
+        for (let k = 0; k < runIndices.length; k++) {
+          const delta = Math.max(0, indents[k] - base);
+          levels[runIndices[k]] = delta >= 2 ? Math.min(3, Math.max(1, Math.round(delta / step))) : 0;
+        }
+      }
+    }
+    i = j;
+  }
+  return levels;
+}
+
+function isPrismSectionHeading(visible, index, isListItem) {
+  if (isListItem) return false;
+  const b = visible[index];
+  if (!b || (b.role || 'prose') !== 'prose') return false;
+  const trimmed = (b.text || '').trim();
+  if (trimmed.length < 3 || trimmed.length > 76 || trimmed.includes('\n')) return false;
+  if (!/^[A-Z0-9#\u4e00-\u9fff]/.test(trimmed)) return false;
+  if (/[.!?;,:]$/.test(trimmed)) return false;
+  if (/^(?:https?:\/\/|\/)/.test(trimmed)) return false;
+  const next = visible[index + 1];
+  if (!next) return false;
+  const nextRole = next.role || 'prose';
+  if (nextRole === 'table' || nextRole === 'code_diff') return true;
+  if (nextRole === 'prose') {
+    const nextText = (next.text || '').trim();
+    if (TP_PROSE_LIST_MARKER_RE.test(nextText)) return true;
+    if ((next.indent || 0) > (b.indent || 0)) return true;
+  }
+  return false;
+}
+
+function buildPrismMetaRowHtml(block, tagLabel, tagClass) {
+  const parts = [];
+  if (tagLabel) {
+    parts.push(`<span class="tp-tag ${tagClass || ''}">${escapeHtml(tagLabel)}</span>`);
+  }
+  if (block.timestamp) {
+    const tsRange =
+      block.lastTimestamp && block.lastTimestamp !== block.timestamp
+        ? `${block.timestamp}–${block.lastTimestamp}`
+        : block.timestamp;
+    parts.push(`<span class="tp-ts">${escapeHtml(tsRange)}</span>`);
+  }
+  if (block.source) {
+    parts.push(`<span class="tp-src">${escapeHtml(block.source)}</span>`);
+  }
+  if (parts.length === 0) return '';
+  return `<div class="tp-meta-row">${parts.join('')}</div>`;
+}
+
+function getPrismBlockDetailKey(surfaceKey, block, index) {
+  const head = (block.text || '').slice(0, 64);
+  return `${surfaceKey || ''}|${block.role}|${index}|${head}`;
+}
+
+function isPrismDuplicateDockedFooter(block, isNearEnd, hasOtherContent = false) {
+  if (!isNearEnd) return false;
+  const text = (block.text || '').trim();
+  if (!text) return true;
+  if (block.role === 'prompt' && /^[❯›>$]\s*$/.test(text)) {
+    return Boolean(appState.lastDockedStatusHtml) || hasOtherContent;
+  }
+  if (!appState.lastDockedStatusHtml) return false;
+  if (TERM_STATUSBAR_RE.test(text) && TERM_STATUSBAR_KEYWORD_RE.test(text)) return true;
+  return false;
+}
+
+function renderPrismLoading(message) {
+  if (!els.prismOutput) return;
+  appState.prismShowingPlaceholder = true;
+  els.prismOutput.innerHTML = `<div class="tp-state-card" role="status" aria-live="polite"><div class="tp-state-head"><span class="inline-spinner" aria-hidden="true"></span><span>${escapeHtml(message || 'Structuring terminal with TermPrism v4…')}</span></div><span class="muted">Running local ONNX inference on your Mac bridge.</span></div>`;
+}
+
+function renderPrismError(message) {
+  if (!els.prismOutput) return;
+  appState.prismShowingPlaceholder = true;
+  const card = document.createElement('div');
+  card.className = 'tp-state-card';
+  card.innerHTML = `<div class="tp-state-head"><span>TermPrism unavailable</span></div><span>${escapeHtml(message || 'Could not parse terminal output.')}</span>`;
+  const actions = document.createElement('div');
+  actions.className = 'tp-state-actions';
+  const fallbackBtn = document.createElement('button');
+  fallbackBtn.type = 'button';
+  fallbackBtn.className = 'tp-mini-btn';
+  fallbackBtn.textContent = 'Switch to Classic';
+  fallbackBtn.addEventListener('click', () => {
+    void setRenderMode('classic');
+  });
+  const retryBtn = document.createElement('button');
+  retryBtn.type = 'button';
+  retryBtn.className = 'tp-mini-btn';
+  retryBtn.textContent = 'Retry Prism';
+  retryBtn.addEventListener('click', () => {
+    void requestPrismParseForCurrentSurface({ forceSetup: true });
+  });
+  actions.append(retryBtn, fallbackBtn);
+  card.appendChild(actions);
+  els.prismOutput.replaceChildren(card);
+}
+
+function renderPrismBlocks(blocks, stats, surfaceKey) {
+  if (!els.prismOutput) return;
+  const wasPinned = appState.pinnedBottom;
+  appState.prismShowingPlaceholder = false;
+
+  const list = Array.isArray(blocks) ? blocks : [];
+  const hasNonEmptyContent = list.some(
+    (b) =>
+      b &&
+      b.role !== 'blank' &&
+      b.role !== 'chrome' &&
+      !(b.role === 'prompt' && /^\s*[❯›>$]?\s*$/.test(b.text || ''))
+  );
+  const visible = [];
+  for (let i = 0; i < list.length; i++) {
+    const b = list[i];
+    if (!b || b.role === 'blank' || b.role === 'chrome') continue;
+    if (isPrismDuplicateDockedFooter(b, i >= list.length - 3, hasNonEmptyContent)) continue;
+    visible.push(b);
+  }
+
+  if (visible.length === 0) {
+    els.prismOutput.innerHTML = `<div class="tp-state-card"><span class="muted">Waiting for terminal output…</span></div>`;
+    return;
+  }
+
+  const indentLevels = computePrismIndentLevels(visible);
+  const frag = document.createDocumentFragment();
+  for (let i = 0; i < visible.length; i++) {
+    const b = visible[i];
+    const role = b.role || 'prose';
+    const text = typeof b.text === 'string' ? b.text : '';
+    const detailKey = getPrismBlockDetailKey(surfaceKey, b, i);
+
+    if (role === 'prompt') {
+      const prefixMatch = /^\s*[❯›>$]\s*/.exec(text);
+      const cleaned = prefixMatch ? text.slice(prefixMatch[0].length) : text;
+      const shift = prefixMatch ? Array.from(prefixMatch[0]).length : 0;
+      const totalLen = Array.from(text).length;
+      const shiftedSpans = shift > 0 ? slicePrismRuns(b.spans, shift, totalLen) : b.spans;
+      const shiftedAnsi = shift > 0 ? slicePrismRuns(b.ansiStyles, shift, totalLen) : b.ansiStyles;
+      const isEmptyPrompt = cleaned.trim().length === 0;
+      const el = document.createElement('div');
+      el.className = isEmptyPrompt ? 'tp-block tp-prompt tp-prompt-empty' : 'tp-block tp-prompt';
+      const bodyHtml = isEmptyPrompt ? '' : renderPrismSpansHtml(cleaned, shiftedSpans, shiftedAnsi);
+      el.innerHTML = `<span class="tp-prompt-caret" aria-hidden="true">❯</span><span class="tp-prompt-body">${bodyHtml}</span>`;
+      frag.appendChild(el);
+      continue;
+    }
+
+    if (role === 'thought') {
+      const details = document.createElement('details');
+      details.className = 'tp-block tp-thought';
+      const saved = prismDetailsState.get(detailKey);
+      details.open = saved !== undefined ? saved : !b.collapse;
+      details.addEventListener('toggle', () => {
+        prismDetailsState.set(detailKey, details.open);
+      });
+      const firstLine = text.split('\n')[0] || 'Reasoning';
+      const preview = firstLine.length > 72 ? `${firstLine.slice(0, 72)}…` : firstLine;
+      const summary = document.createElement('summary');
+      summary.innerHTML = `<span class="tp-chevron" aria-hidden="true">▸</span><span class="tp-tag">Thought</span><span class="tp-summary-preview">${escapeHtml(preview)}</span>`;
+      const body = document.createElement('div');
+      body.className = 'tp-thought-body';
+      body.innerHTML = renderPrismSpansHtml(text, b.spans, b.ansiStyles);
+      details.append(summary, body);
+      frag.appendChild(details);
+      continue;
+    }
+
+    if (role === 'tool_call') {
+      const el = document.createElement('div');
+      el.className = 'tp-block tp-tool';
+      el.innerHTML = `<span class="tp-inline-dot" aria-hidden="true"></span><div class="tp-tool-body">${buildPrismMetaRowHtml(b, 'Tool', 'tp-tag-accent')}<div>${renderPrismSpansHtml(text, b.spans, b.ansiStyles)}</div></div>`;
+      frag.appendChild(el);
+      continue;
+    }
+
+    if (role === 'progress') {
+      const prog = b.progress || {};
+      const pct =
+        typeof prog.pct === 'number' && Number.isFinite(prog.pct)
+          ? Math.max(0, Math.min(100, Math.round(prog.pct)))
+          : null;
+      const label = prog.label || text || 'Working…';
+      const metaBits = [];
+      if (prog.frac) metaBits.push(prog.frac);
+      if (prog.rate) metaBits.push(prog.rate);
+      if (prog.eta) metaBits.push(`ETA ${prog.eta}`);
+      if (b.supersededFrames && b.supersededFrames > 0) {
+        metaBits.push(`pruned ×${b.supersededFrames}`);
+      }
+      const el = document.createElement('div');
+      el.className = 'tp-block tp-progress';
+      el.innerHTML =
+        `<div class="tp-progress-head"><span class="tp-progress-label">${escapeHtml(label)}</span>${pct !== null ? `<span class="tp-progress-pct">${pct}%</span>` : ''}</div>` +
+        `<div class="tp-progress-track"><div class="tp-progress-fill${pct === null ? ' is-indeterminate' : ''}"${pct !== null ? ` style="width:${pct}%"` : ''}></div></div>` +
+        (metaBits.length > 0
+          ? `<div class="tp-progress-meta">${metaBits.map((m) => `<span>${escapeHtml(m)}</span>`).join('<span aria-hidden="true">·</span>')}</div>`
+          : '');
+      frag.appendChild(el);
+      continue;
+    }
+
+    if ((role === 'http_log' || role === 'heartbeat') && b.coalesceCount && b.coalesceCount > 1) {
+      const details = document.createElement('details');
+      details.className = 'tp-block tp-coalesced';
+      const saved = prismDetailsState.get(detailKey);
+      details.open = saved !== undefined ? saved : false;
+      details.addEventListener('toggle', () => {
+        prismDetailsState.set(detailKey, details.open);
+      });
+      let latencyLabel = '';
+      if (Array.isArray(b.latenciesMs) && b.latenciesMs.length > 0) {
+        const minMs = Math.min(...b.latenciesMs);
+        const maxMs = Math.max(...b.latenciesMs);
+        latencyLabel = minMs === maxMs ? `${Math.round(minMs)}ms` : `${Math.round(minMs)}–${Math.round(maxMs)}ms`;
+      }
+      const dotCls = role === 'heartbeat' ? 'tp-inline-dot-good' : 'tp-inline-dot-muted';
+      const summary = document.createElement('summary');
+      summary.innerHTML =
+        `<span class="tp-chevron" aria-hidden="true">▸</span>` +
+        `<span class="tp-inline-dot ${dotCls}" style="margin-top:0" aria-hidden="true"></span>` +
+        `<span class="tp-summary-preview">${renderPrismSpansHtml(text, b.spans, b.ansiStyles)}</span>` +
+        (latencyLabel ? `<span class="tp-coalesce-latency">${escapeHtml(latencyLabel)}</span>` : '') +
+        `<span class="tp-coalesce-count">×${b.coalesceCount}</span>`;
+      const ul = document.createElement('ul');
+      ul.className = 'tp-coalesced-list';
+      const items = Array.isArray(b.coalescedItems) && b.coalescedItems.length > 0 ? b.coalescedItems : [text];
+      for (const item of items) {
+        const li = document.createElement('li');
+        li.textContent = item;
+        ul.appendChild(li);
+      }
+      details.append(summary, ul);
+      frag.appendChild(details);
+      continue;
+    }
+
+    if (role === 'warning' || role === 'error') {
+      const isErr = role === 'error';
+      const cls = isErr ? 'tp-err' : 'tp-warn';
+      const tag = isErr ? 'Error' : 'Warn';
+      const tagCls = isErr ? 'tp-tag-err' : 'tp-tag-warn';
+      const lines = text.split('\n');
+      if (b.collapse && lines.length > 3) {
+        const details = document.createElement('details');
+        details.className = `tp-block ${cls} tp-collapsible-alert`;
+        const saved = prismDetailsState.get(detailKey);
+        details.open = saved !== undefined ? saved : false;
+        details.addEventListener('toggle', () => {
+          prismDetailsState.set(detailKey, details.open);
+        });
+        const summary = document.createElement('summary');
+        summary.innerHTML =
+          `<span class="tp-chevron" aria-hidden="true">▸</span>` +
+          `<span class="tp-tag ${tagCls}">${tag}</span>` +
+          `<span class="tp-summary-preview">${escapeHtml(lines[0])}</span>`;
+        const pre = document.createElement('pre');
+        pre.className = 'tp-alert-detail';
+        pre.innerHTML = renderPrismSpansHtml(text, b.spans, b.ansiStyles);
+        details.append(summary, pre);
+        frag.appendChild(details);
+      } else {
+        const el = document.createElement('div');
+        el.className = `tp-block ${cls}`;
+        el.innerHTML = `${buildPrismMetaRowHtml(b, tag, tagCls)}<div>${renderPrismSpansHtml(text, b.spans, b.ansiStyles)}</div>`;
+        frag.appendChild(el);
+      }
+      continue;
+    }
+
+    if (role === 'code_diff') {
+      const pre = document.createElement('pre');
+      pre.className = 'tp-block tp-code';
+      const lines = text.split('\n');
+      let pos = 0;
+      const lineHtml = lines
+        .map((ln) => {
+          const lnLen = Array.from(ln).length;
+          const lnSpans = slicePrismRuns(b.spans, pos, pos + lnLen);
+          const lnAnsi = slicePrismRuns(b.ansiStyles, pos, pos + lnLen);
+          pos += lnLen + 1;
+          let lineCls = 'tp-code-line';
+          if (ln.startsWith('+') && !ln.startsWith('+++')) lineCls += ' tp-code-add';
+          else if (ln.startsWith('-') && !ln.startsWith('---')) lineCls += ' tp-code-del';
+          else if (ln.startsWith('@@')) lineCls += ' tp-code-hunk';
+          const contentHtml = ln ? renderPrismSpansHtml(ln, lnSpans, lnAnsi) : ' ';
+          return `<span class="${lineCls}">${contentHtml}</span>`;
+        })
+        .join('');
+      pre.innerHTML = lineHtml;
+      frag.appendChild(pre);
+      continue;
+    }
+
+    if (role === 'table') {
+      const tbl = b.table;
+      if (tbl && Array.isArray(tbl.rows) && tbl.rows.length > 0) {
+        const wrap = document.createElement('div');
+        wrap.className = 'tp-block tp-table-wrap';
+        const alignments = Array.isArray(tbl.alignments) ? tbl.alignments : [];
+        let tableHtml = '<table class="tp-table">';
+        if (Array.isArray(tbl.headers) && tbl.headers.length > 0) {
+          tableHtml += '<thead><tr>';
+          for (let ci = 0; ci < tbl.headers.length; ci++) {
+            const cls = alignments[ci] === 'right' ? ' class="is-right"' : '';
+            tableHtml += `<th${cls}>${escapeHtml(tbl.headers[ci])}</th>`;
+          }
+          tableHtml += '</tr></thead>';
+        }
+        tableHtml += '<tbody>';
+        for (const row of tbl.rows) {
+          tableHtml += '<tr>';
+          for (let ci = 0; ci < row.length; ci++) {
+            const cls = alignments[ci] === 'right' ? ' class="is-right"' : '';
+            tableHtml += `<td${cls}>${escapeHtml(row[ci])}</td>`;
+          }
+          tableHtml += '</tr>';
+        }
+        tableHtml += '</tbody></table>';
+        wrap.innerHTML = tableHtml;
+        frag.appendChild(wrap);
+      } else {
+        const pre = document.createElement('pre');
+        pre.className = 'tp-block tp-code';
+        pre.innerHTML = renderPrismSpansHtml(text, b.spans, b.ansiStyles);
+        frag.appendChild(pre);
+      }
+      continue;
+    }
+
+    if (role === 'log_entry' || role === 'http_log' || role === 'heartbeat') {
+      const el = document.createElement('div');
+      el.className = 'tp-block tp-log';
+      el.innerHTML = `${buildPrismMetaRowHtml(b, null, '')}<div>${renderPrismSpansHtml(text, b.spans, b.ansiStyles)}</div>`;
+      frag.appendChild(el);
+      continue;
+    }
+
+    // Default: prose
+    const p = document.createElement('div');
+    const listMatch = TP_PROSE_LIST_PARTS_RE.exec(text);
+    const indentLevel = indentLevels[i] || 0;
+    const metaHtml = buildPrismMetaRowHtml(b, null, '');
+    if (listMatch) {
+      const marker = listMatch[2];
+      const bodyText = listMatch[4];
+      const markerStart = Array.from(listMatch[1]).length;
+      const markerEnd = markerStart + Array.from(marker).length;
+      const bodyStart = markerEnd + Array.from(listMatch[3]).length;
+      const totalLen = Array.from(text).length;
+      const markerAnsi = slicePrismRuns(b.ansiStyles, markerStart, markerEnd);
+      const bodySpans = slicePrismRuns(b.spans, bodyStart, totalLen);
+      const bodyAnsi = slicePrismRuns(b.ansiStyles, bodyStart, totalLen);
+      const isNum = /^\d/.test(marker);
+      const markerTone = markerAnsi.find((st) => st.tone && TP_ANSI_TONES.has(st.tone))?.tone;
+      const markerCls = [
+        'tp-list-marker',
+        isNum ? 'is-num' : 'is-bullet',
+        markerTone ? `tp-ansi-${markerTone}` : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
+      p.className = 'tp-block tp-prose tp-prose-list-item';
+      if (indentLevel > 0) {
+        p.style.setProperty('--tp-indent-level', String(indentLevel));
+      }
+      p.innerHTML =
+        `${metaHtml}` +
+        `<span class="${markerCls}" aria-hidden="true">${escapeHtml(marker)}</span>` +
+        `<div class="tp-list-body">${renderPrismProseHtml(bodyText, bodySpans, bodyAnsi, { isListBody: true })}</div>`;
+    } else {
+      const isHeading = isPrismSectionHeading(visible, i, false);
+      p.className = isHeading ? 'tp-block tp-prose tp-prose-heading' : 'tp-block tp-prose';
+      if (indentLevel > 0 && !isHeading) {
+        p.style.setProperty('--tp-indent-level', String(indentLevel));
+        p.classList.add('tp-prose-indented');
+      }
+      p.innerHTML = `${metaHtml}${renderPrismProseHtml(text, b.spans, b.ansiStyles)}`;
+    }
+    frag.appendChild(p);
+  }
+
+  if (stats) {
+    const caption = document.createElement('div');
+    caption.className = 'tp-footer-caption';
+    const ms = typeof stats.timingMs === 'number' ? `${Math.round(stats.timingMs)} ms` : '';
+    const bits = [
+      `TermPrism ${stats.model || 'v4'}`,
+      `${visible.length} ${visible.length === 1 ? 'block' : 'blocks'}`,
+      stats.cacheHit ? 'cached' : ms,
+    ].filter(Boolean);
+    caption.textContent = bits.join(' · ');
+    frag.appendChild(caption);
+  }
+
+  els.prismOutput.replaceChildren(frag);
+  if (wasPinned && appState.renderMode === 'prism' && els.terminalScroll) {
+    els.terminalScroll.scrollTop = els.terminalScroll.scrollHeight;
+  }
+}
+
+function renderPrismFrame(payload) {
+  if (!payload || payload.surfaceRef !== appState.selectedSurface) return;
+  if (
+    typeof payload.selectionGen === 'number' &&
+    payload.selectionGen !== appState.selectionGen
+  ) {
+    return;
+  }
+  handleBridgeEpoch(payload.epoch);
+  if (
+    typeof payload.rev === 'number' &&
+    appState.lastPrismSurface === payload.surfaceRef &&
+    payload.rev < appState.lastPrismRev
+  ) {
+    return;
+  }
+  appState.lastPrismSurface = payload.surfaceRef;
+  appState.lastPrismHash = payload.hash || null;
+  if (typeof payload.rev === 'number') appState.lastPrismRev = payload.rev;
+  appState.prismBusy = false;
+
+  const cacheKey = getCanonicalSurfaceKey(payload.surfaceRef, appState.selectedWorkspace);
+  cacheSurfacePrism(cacheKey, {
+    hash: payload.hash || null,
+    blocks: payload.blocks || [],
+    stats: payload.stats || null,
+  });
+
+  if (appState.renderMode === 'prism') {
+    syncRenderModeUI();
+    renderPrismBlocks(payload.blocks, payload.stats, cacheKey);
+  }
+}
+
+async function requestPrismParseForCurrentSurface({ forceSetup = false } = {}) {
+  if (!appState.selectedSurface || appState.renderMode !== 'prism') return;
+  const targetSurface = appState.selectedSurface;
+  const targetWorkspace = appState.selectedWorkspace;
+  const targetGen = appState.selectionGen;
+  const cacheKey = getCanonicalSurfaceKey(targetSurface, targetWorkspace);
+
+  if (appState.prismParseAbortController) {
+    appState.prismParseAbortController.abort();
+  }
+  const ac = new AbortController();
+  appState.prismParseAbortController = ac;
+  appState.prismBusy = true;
+  syncRenderModeUI();
+
+  try {
+    let status = appState.termprismStatus;
+    if (!status || forceSetup) {
+      status = await apiFetch('/api/termprism/status', { signal: ac.signal });
+      appState.termprismStatus = status;
+    }
+
+    if (!status?.available) {
+      renderPrismLoading('Downloading TermPrism v4 (2.88 MB)…');
+      showToast('Downloading TermPrism v4 on your Mac…');
+      const setupRes = await apiFetch('/api/termprism/setup', {
+        method: 'POST',
+        signal: ac.signal,
+        body: JSON.stringify({}),
+      });
+      appState.termprismStatus = setupRes;
+      if (!setupRes?.available) {
+        throw new Error(setupRes?.error || 'TermPrism assets could not be installed');
+      }
+      showToast('TermPrism v4 ready');
+    }
+
+    if (
+      appState.renderMode !== 'prism' ||
+      appState.selectedSurface !== targetSurface ||
+      appState.selectionGen !== targetGen
+    ) {
+      return;
+    }
+
+    const text = getCurrentScreenTextForPrism();
+    if (!text.trim()) {
+      // Wait for live SSE screen + prism frames once connected
+      renderPrismLoading('Waiting for terminal output…');
+      return;
+    }
+
+    let currentPaneWidth = null;
+    const workspaces = appState.state?.workspaces;
+    if (Array.isArray(workspaces)) {
+      for (const ws of workspaces) {
+        const surf = Array.isArray(ws?.surfaces)
+          ? ws.surfaces.find((s) => s && s.ref === targetSurface)
+          : null;
+        if (surf && typeof surf.columns === 'number' && surf.columns > 0) {
+          currentPaneWidth = surf.columns;
+          break;
+        }
+      }
+    }
+
+    const parsed = await apiFetch('/api/termprism/parse', {
+      method: 'POST',
+      signal: ac.signal,
+      body: JSON.stringify({
+        surface: targetSurface,
+        text,
+        ...(currentPaneWidth ? { paneWidth: currentPaneWidth } : {}),
+      }),
+    });
+
+    if (
+      appState.renderMode !== 'prism' ||
+      appState.selectedSurface !== targetSurface ||
+      appState.selectionGen !== targetGen
+    ) {
+      return;
+    }
+
+    cacheSurfacePrism(cacheKey, {
+      hash: parsed.hash || null,
+      blocks: parsed.blocks || [],
+      stats: parsed.stats || null,
+    });
+    appState.lastPrismSurface = targetSurface;
+    appState.lastPrismHash = parsed.hash || null;
+    renderPrismBlocks(parsed.blocks, parsed.stats, cacheKey);
+  } catch (err) {
+    if (err && err.name === 'AbortError') return;
+    if (appState.renderMode !== 'prism' || appState.selectedSurface !== targetSurface) return;
+    const msg = err?.message || 'TermPrism failed to load';
+    showToast(msg);
+    if (appState.prismShowingPlaceholder) {
+      renderPrismError(msg);
+    }
+  } finally {
+    if (appState.prismParseAbortController === ac) {
+      appState.prismParseAbortController = null;
+    }
+    appState.prismBusy = false;
+    syncRenderModeUI();
+  }
+}
+
+async function setRenderMode(nextMode) {
+  const safeMode = VALID_RENDER_MODES.includes(nextMode) ? nextMode : 'classic';
+  if (appState.renderMode === safeMode) return;
+  const wasPinned = appState.pinnedBottom;
+  appState.renderMode = safeMode;
+  localStorage.setItem('cmux_render_mode', safeMode);
+
+  if (safeMode === 'classic') {
+    if (appState.prismParseAbortController) {
+      appState.prismParseAbortController.abort();
+      appState.prismParseAbortController = null;
+    }
+    appState.prismBusy = false;
+    syncRenderModeUI();
+    if (wasPinned && els.terminalScroll) {
+      els.terminalScroll.scrollTop = els.terminalScroll.scrollHeight;
+    }
+    if (appState.selectedSurface) {
+      void syncStreamSelection();
+    }
+    return;
+  }
+
+  // Switching to Prism
+  syncRenderModeUI();
+  const cacheKey = getCanonicalSurfaceKey(appState.selectedSurface, appState.selectedWorkspace);
+  const cached = cacheKey ? surfacePrismCache.get(cacheKey) : null;
+  if (cached && Array.isArray(cached.blocks) && cached.blocks.length > 0) {
+    renderPrismBlocks(cached.blocks, cached.stats, cacheKey);
+  } else {
+    renderPrismLoading('Structuring terminal with TermPrism v4…');
+  }
+
+  if (appState.selectedSurface) {
+    void syncStreamSelection();
+    void requestPrismParseForCurrentSurface();
+  }
+}
+
 function renderScreen(screen) {
   if (!screen || screen.surfaceRef !== appState.selectedSurface) return;
   if (
@@ -2947,6 +4295,16 @@ function renderScreen(screen) {
   if (!wasConfirmed) {
     renderSurfaceHeader();
     syncControlLockState();
+  }
+
+  if (
+    appState.renderMode === 'prism' &&
+    appState.prismShowingPlaceholder &&
+    !appState.prismBusy &&
+    appState.termprismStatus &&
+    !appState.termprismStatus.available
+  ) {
+    void requestPrismParseForCurrentSurface();
   }
 }
 
@@ -3026,69 +4384,182 @@ function renderScreenDelta(delta) {
   scheduleTerminalCommit();
 }
 
+function clearSseWatchdogs() {
+  if (appState.sseConnectTimer) {
+    clearTimeout(appState.sseConnectTimer);
+    appState.sseConnectTimer = null;
+  }
+  if (appState.sseLivenessTimer) {
+    clearTimeout(appState.sseLivenessTimer);
+    appState.sseLivenessTimer = null;
+  }
+}
+
+function resetSseLivenessTimer(streamGen) {
+  if (streamGen !== appState.sseGen || !appState.sseHeartbeatMs) return;
+  connTelem.lastPingAt = Date.now();
+  if (appState.sseLivenessTimer) {
+    clearTimeout(appState.sseLivenessTimer);
+    appState.sseLivenessTimer = null;
+  }
+  const timeoutMs = Math.max(SSE_LIVENESS_MIN_MS, appState.sseHeartbeatMs * 2 + 8000);
+  appState.sseLivenessTimer = setTimeout(() => {
+    appState.sseLivenessTimer = null;
+    if (streamGen !== appState.sseGen || document.hidden) return;
+    const sec = Math.round(timeoutMs / 1000);
+    connTelem.lastReason = `No heartbeat for ${sec}s`;
+    recordConnEvent('stale', `No ping/data for ${sec}s — reconnecting`, 'warn');
+    connectStream({ isRetry: true, reason: `liveness timeout (${sec}s)` });
+  }, timeoutMs);
+}
+
+function scheduleReconnect(reason) {
+  if (
+    document.hidden ||
+    !els.authOverlay.classList.contains('hidden') ||
+    !els.forbiddenBanner.classList.contains('hidden')
+  ) {
+    return;
+  }
+  if (!navigator.onLine) {
+    connTelem.lastReason = 'Device offline';
+    recordConnEvent('offline', 'Waiting for device network', 'err');
+    setConnPhase('offline', { reason: 'Device offline', nextRetryAt: null });
+    return;
+  }
+  appState.reconnectAttempt += 1;
+  connTelem.attempt = appState.reconnectAttempt;
+  if (reason) connTelem.lastReason = reason;
+  if (appState.reconnectTimer) return;
+  const attempt = appState.reconnectAttempt;
+  const delayMs =
+    attempt === 1
+      ? 450
+      : Math.min(8000, Math.round(600 * Math.pow(1.75, Math.max(0, attempt - 1))));
+  const nextRetryAt = Date.now() + delayMs;
+  recordConnEvent(
+    'wait',
+    `Retry #${attempt + 1} in ${formatDurationShort(delayMs)}${reason ? ` (${reason})` : ''}`,
+    'warn'
+  );
+  setConnPhase('backoff', { reason: reason || connTelem.lastReason, nextRetryAt });
+  appState.reconnectTimer = setTimeout(() => {
+    appState.reconnectTimer = null;
+    connTelem.nextRetryAt = null;
+    if (
+      !document.hidden &&
+      els.authOverlay.classList.contains('hidden') &&
+      els.forbiddenBanner.classList.contains('hidden')
+    ) {
+      connectStream({ isRetry: true, reason: 'backoff elapsed' });
+    }
+  }, delayMs);
+}
+
 function disconnectStream({ disarm = true } = {}) {
   appState.sseGen++;
+  clearSseWatchdogs();
   if (appState.reconnectTimer) {
     clearTimeout(appState.reconnectTimer);
     appState.reconnectTimer = null;
   }
+  connTelem.nextRetryAt = null;
+  connTelem.connectTimeoutAt = null;
   if (appState.selectAbortController) {
     appState.selectAbortController.abort();
     appState.selectAbortController = null;
+  }
+  if (appState.healthProbeAbortController) {
+    appState.healthProbeAbortController.abort();
+    appState.healthProbeAbortController = null;
+    appState.healthProbeInFlight = false;
   }
   if (appState.eventSource) {
     appState.eventSource.close();
     appState.eventSource = null;
   }
   appState.sseClientId = null;
+  appState.sseHeartbeatMs = null;
   if (disarm) {
     appState.screenConfirmedFor = null;
     syncControlLockState();
   }
 }
 
-async function probeAuthOnStreamError() {
+async function probeAuthOnStreamError(triggerReason) {
   if (appState.healthProbeInFlight || document.hidden) return;
+  if (!navigator.onLine) {
+    scheduleReconnect('Device offline');
+    return;
+  }
   appState.healthProbeInFlight = true;
+  const probeGen = appState.sseGen;
+  const ac = new AbortController();
+  appState.healthProbeAbortController = ac;
+  const startedAt = Date.now();
+  let timedOut = false;
+  const probeTimer = setTimeout(() => {
+    timedOut = true;
+    ac.abort();
+  }, HEALTH_PROBE_TIMEOUT_MS);
+  setConnPhase('probing', { reason: triggerReason || connTelem.lastReason });
+  recordConnEvent('probe', `Checking /api/health (${HEALTH_PROBE_TIMEOUT_MS / 1000}s limit)`);
+  let nextReason = triggerReason || connTelem.lastReason;
   try {
-    const res = await fetch('/api/health', { credentials: 'same-origin' });
+    const res = await fetch(`/api/health?_t=${Date.now()}`, {
+      cache: 'no-store',
+      credentials: 'same-origin',
+      signal: ac.signal,
+    });
+    const rtt = Date.now() - startedAt;
     const data = await res.json().catch(() => ({}));
+    if (probeGen !== appState.sseGen) return;
+    connTelem.lastHealthStatus = `HTTP ${res.status}`;
+    connTelem.lastHealthMs = rtt;
+    recordConnEvent('probe', `Health HTTP ${res.status} in ${rtt}ms`, res.ok ? 'ok' : 'warn');
     if (res.ok || data.bridgeVersion || data.bridgeEpoch) {
       updateBridgeVersion(data.bridgeVersion);
     }
     if (res.status === 403 || data.authCode === 'forbidden_user') {
+      setConnPhase('forbidden', { reason: 'Forbidden (403)' });
       showForbidden(data.error);
       return;
     }
     if (data.authRequired && !data.authenticated) {
+      setConnPhase('locked', { reason: 'Auth required' });
       showAuthPrompt(data.authCode === 'session_expired' ? 'Session expired. Sign in again.' : '');
       return;
     }
-  } catch {
-    // network error — reconnect below
+    if (!res.ok) {
+      nextReason = `Health HTTP ${res.status} (${rtt}ms)`;
+    } else {
+      nextReason = `${triggerReason || 'SSE error'} · health ok (${rtt}ms)`;
+    }
+  } catch (err) {
+    const rtt = Date.now() - startedAt;
+    const errMsg = timedOut
+      ? `Health timed out (${Math.round(HEALTH_PROBE_TIMEOUT_MS / 1000)}s)`
+      : `Health failed (${err?.message || 'network'})`;
+    connTelem.lastHealthStatus = timedOut ? 'Timeout' : 'Network err';
+    connTelem.lastHealthMs = rtt;
+    nextReason = errMsg;
+    recordConnEvent('probe', `${errMsg} after ${rtt}ms`, 'err');
   } finally {
-    appState.healthProbeInFlight = false;
+    clearTimeout(probeTimer);
+    if (appState.healthProbeAbortController === ac) {
+      appState.healthProbeAbortController = null;
+      appState.healthProbeInFlight = false;
+    }
   }
 
-  if (document.hidden || !els.authOverlay.classList.contains('hidden') || !els.forbiddenBanner.classList.contains('hidden')) {
-    return;
-  }
-
-  setConnection('warn', 'Reconnecting');
-  if (!appState.reconnectTimer) {
-    appState.reconnectTimer = setTimeout(() => {
-      appState.reconnectTimer = null;
-      if (!document.hidden && els.authOverlay.classList.contains('hidden') && els.forbiddenBanner.classList.contains('hidden')) {
-        connectStream();
-      }
-    }, 2000);
-  }
+  if (probeGen !== appState.sseGen) return;
+  scheduleReconnect(nextReason);
 }
 
 async function syncStreamSelection() {
   if (!appState.eventSource || appState.eventSource.readyState !== EventSource.OPEN || !appState.sseClientId) {
     if (!appState.eventSource && !document.hidden) {
-      connectStream();
+      connectStream({ reason: 'selection sync' });
     }
     return;
   }
@@ -3099,6 +4570,11 @@ async function syncStreamSelection() {
   const ac = new AbortController();
   appState.selectAbortController = ac;
   const targetGen = appState.selectionGen;
+  let timedOut = false;
+  const selectTimer = setTimeout(() => {
+    timedOut = true;
+    ac.abort();
+  }, SELECT_REQUEST_TIMEOUT_MS);
 
   try {
     const res = await apiFetch('/api/events/select', {
@@ -3109,6 +4585,7 @@ async function syncStreamSelection() {
         workspace: appState.selectedWorkspace,
         surface: appState.selectedSurface,
         lines: 200,
+        prism: appState.renderMode === 'prism',
         selectionGen: targetGen,
       }),
     });
@@ -3116,28 +4593,53 @@ async function syncStreamSelection() {
       handleBridgeEpoch(res.bridgeEpoch);
     }
   } catch (err) {
-    if (err && err.name === 'AbortError') return;
+    if (err && err.name === 'AbortError' && !timedOut) return;
     if (targetGen !== appState.selectionGen) return;
-    // Active SSE stream disappeared (e.g. bridge restarted) — reconnect cleanly
-    connectStream();
+    const why = timedOut ? 'select timed out (8s)' : `select error (${err?.message || 'failed'})`;
+    recordConnEvent('select', `${why} — reconnecting`, 'warn');
+    // Active SSE stream disappeared or stalled — reconnect cleanly
+    connectStream({ isRetry: true, reason: why });
   } finally {
+    clearTimeout(selectTimer);
     if (appState.selectAbortController === ac) {
       appState.selectAbortController = null;
     }
   }
 }
 
-function connectStream() {
+function connectStream({ isRetry = false, reason = '' } = {}) {
   if (document.hidden) return;
   disconnectStream({ disarm: true });
   appState.lastScreenRev = 0;
+  if (!isRetry) {
+    appState.reconnectAttempt = 0;
+  }
+  if (!navigator.onLine) {
+    connTelem.lastReason = 'Device offline';
+    recordConnEvent('offline', 'Cannot connect — device offline', 'err');
+    setConnPhase('offline', { reason: 'Device offline' });
+    return;
+  }
+
+  const attemptNum = isRetry ? appState.reconnectAttempt + 1 : 1;
+  connTelem.attempt = attemptNum;
+  const connectStartedAt = Date.now();
+  connTelem.connectStartedAt = connectStartedAt;
+  connTelem.openedAt = null;
+  connTelem.readyAt = null;
 
   const params = new URLSearchParams({
     brief: '0',
     delta: '1',
     events: '0',
+    prism: appState.renderMode === 'prism' ? '1' : '0',
     selectionGen: String(appState.selectionGen),
+    tabId: TAB_ID,
+    _t: String(connectStartedAt),
   });
+  if (appState.lastSseClientId) {
+    params.set('replace', appState.lastSseClientId);
+  }
   if (appState.selectedWorkspace) params.set('workspace', appState.selectedWorkspace);
   if (appState.selectedSurface) {
     params.set('surface', appState.selectedSurface);
@@ -3146,15 +4648,99 @@ function connectStream() {
   const url = `/api/events?${params.toString()}`;
   const streamGen = appState.sseGen;
 
-  setConnection('idle', 'Connecting');
+  const timeoutStepIdx = Math.min(
+    Math.max(0, attemptNum - 1),
+    SSE_CONNECT_TIMEOUT_STEPS_MS.length - 1
+  );
+  const connectTimeoutMs = SSE_CONNECT_TIMEOUT_STEPS_MS[timeoutStepIdx];
+
+  recordConnEvent(
+    'open',
+    `Attempt #${attemptNum}${reason ? ` (${reason})` : ''}${appState.lastSseClientId ? ` replace=${appState.lastSseClientId.slice(0, 6)}` : ''} · ${Math.round(connectTimeoutMs / 1000)}s limit`
+  );
+  setConnPhase('opening', { connectTimeoutAt: connectStartedAt + connectTimeoutMs });
+
   const es = new EventSource(url);
   appState.eventSource = es;
 
+  let httpOpened = false;
+  let readyReceived = false;
+
+  const armConnectTimeout = (budgetMs) => {
+    if (appState.sseConnectTimer) {
+      clearTimeout(appState.sseConnectTimer);
+      appState.sseConnectTimer = null;
+    }
+    appState.sseConnectTimer = setTimeout(() => {
+      appState.sseConnectTimer = null;
+      if (appState.eventSource !== es || streamGen !== appState.sseGen || document.hidden) return;
+      const timeoutSec = (budgetMs / 1000).toFixed(1).replace(/\.0$/, '');
+      const why = httpOpened
+        ? `No ready frame (${timeoutSec}s after HTTP 200)`
+        : `Handshake timed out (${timeoutSec}s)`;
+      connTelem.lastReason = why;
+      recordConnEvent(
+        'timeout',
+        `${why} · readyState=${es.readyState}`,
+        'err'
+      );
+      // Stalled handshake (common right after iOS wake or over high-RTT DERP relay)
+      disconnectStream({ disarm: true });
+      if (appState.reconnectAttempt > 0 && appState.reconnectAttempt % 3 === 0) {
+        void probeAuthOnStreamError(why);
+      } else {
+        scheduleReconnect(why);
+      }
+    }, budgetMs);
+  };
+
+  es.onopen = () => {
+    if (appState.eventSource !== es || streamGen !== appState.sseGen) return;
+    httpOpened = true;
+    const openMs = Date.now() - connectStartedAt;
+    connTelem.openedAt = Date.now();
+    if (!readyReceived) {
+      recordConnEvent('http', `HTTP 200 opened in ${openMs}ms — awaiting ready`, 'ok');
+      setConnPhase('open_wait_ready', {
+        connectTimeoutAt: Date.now() + SSE_READY_AFTER_OPEN_TIMEOUT_MS,
+      });
+      armConnectTimeout(SSE_READY_AFTER_OPEN_TIMEOUT_MS);
+    }
+  };
+
+  armConnectTimeout(connectTimeoutMs);
+
   es.addEventListener('ready', (ev) => {
     if (streamGen !== appState.sseGen) return;
+    readyReceived = true;
+    if (appState.sseConnectTimer) {
+      clearTimeout(appState.sseConnectTimer);
+      appState.sseConnectTimer = null;
+    }
+    const readyMs = Date.now() - connectStartedAt;
+    connTelem.readyAt = Date.now();
+    connTelem.lastReadyMs = readyMs;
+    connTelem.lastPingAt = Date.now();
+    appState.reconnectAttempt = 0;
+    connTelem.attempt = 0;
     try {
       const payload = JSON.parse(ev.data);
       appState.sseClientId = payload.clientId || null;
+      if (appState.sseClientId) {
+        appState.lastSseClientId = appState.sseClientId;
+      }
+      appState.sseHeartbeatMs =
+        typeof payload.heartbeatMs === 'number' && payload.heartbeatMs > 0
+          ? payload.heartbeatMs
+          : null;
+      const hbNote = appState.sseHeartbeatMs ? `hb=${Math.round(appState.sseHeartbeatMs / 1000)}s` : 'hb=legacy';
+      recordConnEvent(
+        'ready',
+        `Ready in ${readyMs}ms (${hbNote}${appState.sseClientId ? `, id=${appState.sseClientId.slice(0, 6)}` : ''})`,
+        'ok'
+      );
+      setConnPhase('syncing');
+      resetSseLivenessTimer(streamGen);
       handleBridgeEpoch(payload.bridgeEpoch);
       updateBridgeVersion(payload.bridgeVersion);
       if (typeof payload.authRequired === 'boolean') {
@@ -3163,6 +4749,9 @@ function connectStream() {
       }
       if (payload.caffeinate) {
         renderCaffeinateButton(payload.caffeinate);
+      }
+      if (payload.termprism) {
+        appState.termprismStatus = payload.termprism;
       }
       void refreshPushSubscriptionState({ syncWithServer: true });
       els.authOverlay.classList.add('hidden');
@@ -3177,8 +4766,14 @@ function connectStream() {
     }
   });
 
+  es.addEventListener('ping', () => {
+    if (streamGen !== appState.sseGen) return;
+    resetSseLivenessTimer(streamGen);
+  });
+
   es.addEventListener('state', (ev) => {
     if (streamGen !== appState.sseGen) return;
+    resetSseLivenessTimer(streamGen);
     try {
       renderSnapshot(JSON.parse(ev.data));
     } catch {
@@ -3188,6 +4783,7 @@ function connectStream() {
 
   es.addEventListener('screen', (ev) => {
     if (streamGen !== appState.sseGen) return;
+    resetSseLivenessTimer(streamGen);
     try {
       renderScreen(JSON.parse(ev.data));
     } catch {
@@ -3197,6 +4793,7 @@ function connectStream() {
 
   es.addEventListener('screen_delta', (ev) => {
     if (streamGen !== appState.sseGen) return;
+    resetSseLivenessTimer(streamGen);
     try {
       renderScreenDelta(JSON.parse(ev.data));
     } catch {
@@ -3204,8 +4801,39 @@ function connectStream() {
     }
   });
 
+  es.addEventListener('prism', (ev) => {
+    if (streamGen !== appState.sseGen) return;
+    resetSseLivenessTimer(streamGen);
+    try {
+      renderPrismFrame(JSON.parse(ev.data));
+    } catch {
+      // ignore
+    }
+  });
+
+  es.addEventListener('prism_error', (ev) => {
+    if (streamGen !== appState.sseGen) return;
+    resetSseLivenessTimer(streamGen);
+    try {
+      const payload = JSON.parse(ev.data);
+      if (
+        payload.surfaceRef === appState.selectedSurface &&
+        (payload.selectionGen === undefined || payload.selectionGen === appState.selectionGen)
+      ) {
+        appState.prismBusy = false;
+        syncRenderModeUI();
+        if (appState.renderMode === 'prism' && appState.prismShowingPlaceholder) {
+          renderPrismError(payload.error || 'TermPrism inference failed');
+        }
+      }
+    } catch {
+      // ignore
+    }
+  });
+
   es.addEventListener('screen_error', (ev) => {
     if (streamGen !== appState.sseGen) return;
+    resetSseLivenessTimer(streamGen);
     try {
       const payload = JSON.parse(ev.data);
       if (
@@ -3237,8 +4865,16 @@ function connectStream() {
 
   es.onerror = () => {
     if (appState.eventSource !== es || streamGen !== appState.sseGen) return;
+    const elapsedMs = Date.now() - connectStartedAt;
+    const why = readyReceived
+      ? `Stream dropped after ${formatDurationShort(elapsedMs)}`
+      : httpOpened
+        ? `Closed before ready (${formatDurationShort(elapsedMs)})`
+        : `SSE error before open (${formatDurationShort(elapsedMs)})`;
+    connTelem.lastReason = why;
+    recordConnEvent('error', `${why} · readyState=${es.readyState}`, 'err');
     disconnectStream({ disarm: true });
-    void probeAuthOnStreamError();
+    void probeAuthOnStreamError(why);
   };
 }
 
@@ -3266,6 +4902,9 @@ async function fetchScreenOnce() {
       return;
     }
     renderScreen(screen);
+    if (appState.renderMode === 'prism') {
+      void requestPrismParseForCurrentSurface();
+    }
   } catch (err) {
     if (gen !== appState.selectionGen || streamGen !== appState.sseGen) return;
     showToast(err.message);
@@ -3281,12 +4920,21 @@ function openSurface(workspaceRef, surfaceRef) {
   appState.selectedSurface = surfaceRef;
   appState.screenConfirmedFor = null;
   appState.lastScreenRev = 0;
+  appState.lastPrismRev = 0;
+  appState.lastPrismSurface = null;
+  appState.lastPrismHash = null;
+  if (appState.prismParseAbortController) {
+    appState.prismParseAbortController.abort();
+    appState.prismParseAbortController = null;
+  }
+  appState.prismBusy = false;
   appState.screenFetchedAt = null;
   appState.pinnedBottom = true;
   appState.lastSurfaceStripSig = '';
 
   els.deckView.classList.add('hidden');
   els.surfaceView.classList.remove('hidden');
+  syncRenderModeUI();
 
   const cacheKey = getCanonicalSurfaceKey(surfaceRef, workspaceRef);
   const cachedLines = cacheKey ? surfaceScreenCache.get(cacheKey) : null;
@@ -3308,6 +4956,17 @@ function openSurface(workspaceRef, surfaceRef) {
     const label = [ws?.title, surf?.title].filter(Boolean).join(' · ');
     clearDockedTerminalStatusbar();
     showTerminalLoading(label);
+  }
+  if (appState.renderMode === 'prism') {
+    const cachedPrism = cacheKey ? surfacePrismCache.get(cacheKey) : null;
+    if (cachedPrism && Array.isArray(cachedPrism.blocks) && cachedPrism.blocks.length > 0) {
+      renderPrismBlocks(cachedPrism.blocks, cachedPrism.stats, cacheKey);
+    } else {
+      renderPrismLoading('Structuring terminal with TermPrism v4…');
+      if (cachedLines && cachedLines.length > 0) {
+        void requestPrismParseForCurrentSurface();
+      }
+    }
   }
   restoreDraftForSelectedSurface();
   renderSurfaceHeader();
@@ -3352,6 +5011,14 @@ function closeSurfaceView() {
   appState.selectedSurface = null;
   appState.screenConfirmedFor = null;
   appState.lastScreenRev = 0;
+  appState.lastPrismRev = 0;
+  appState.lastPrismSurface = null;
+  appState.lastPrismHash = null;
+  if (appState.prismParseAbortController) {
+    appState.prismParseAbortController.abort();
+    appState.prismParseAbortController = null;
+  }
+  appState.prismBusy = false;
   appState.lastSurfaceStripSig = '';
   clearDockedTerminalStatusbar();
 
@@ -4841,6 +6508,15 @@ if (els.rawKeysStrip) {
   });
 }
 
+if (els.renderModeToggle) {
+  els.renderModeToggle.addEventListener('click', (e) => {
+    const btn = e.target.closest('.mode-seg-btn');
+    if (!btn || !btn.dataset.mode) return;
+    void setRenderMode(btn.dataset.mode);
+  });
+}
+syncRenderModeUI();
+
 els.composerForm.addEventListener('click', (e) => {
   if (els.composerForm.classList.contains('is-locked') || appState.sendingPrompt) {
     if (!e.target.closest('button:not(:disabled)')) {
@@ -4890,11 +6566,52 @@ els.composerForm.addEventListener('submit', async (e) => {
   }
 });
 
+// Connection diagnostics modal bindings
+if (els.connPill) {
+  els.connPill.addEventListener('click', () => openConnDiagModal());
+}
+if (els.detailConnPill) {
+  els.detailConnPill.addEventListener('click', () => openConnDiagModal());
+}
+if (els.closeConnDiag) {
+  els.closeConnDiag.addEventListener('click', () => closeConnDiagModal());
+}
+if (els.connDiagOverlay) {
+  els.connDiagOverlay.addEventListener('click', (e) => {
+    if (e.target === els.connDiagOverlay) closeConnDiagModal();
+  });
+}
+if (els.connDiagRetryBtn) {
+  els.connDiagRetryBtn.addEventListener('click', () => {
+    if (els.authOverlay.classList.contains('hidden') && els.forbiddenBanner.classList.contains('hidden')) {
+      recordConnEvent('manual', 'Manual retry triggered');
+      connectStream({ isRetry: false, reason: 'manual retry' });
+    }
+  });
+}
+if (els.connDiagProbeBtn) {
+  els.connDiagProbeBtn.addEventListener('click', () => {
+    void runManualHealthProbe();
+  });
+}
+if (els.connDiagCopyBtn) {
+  els.connDiagCopyBtn.addEventListener('click', () => {
+    void copyConnDiagLog();
+  });
+}
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && isConnDiagOpen()) {
+    closeConnDiagModal();
+  }
+});
+
 // Single visibility-aware SSE owner: disconnect and disarm immediately when hidden/pagehide
 document.addEventListener('visibilitychange', () => {
   if (document.hidden || document.visibilityState !== 'visible') {
+    recordConnEvent('pause', 'Tab backgrounded — closing stream');
     disconnectStream({ disarm: true });
     if (els.authOverlay.classList.contains('hidden') && els.forbiddenBanner.classList.contains('hidden')) {
+      setConnPhase('paused');
       setConnection('idle', 'Paused');
     }
     return;
@@ -4905,12 +6622,31 @@ document.addEventListener('visibilitychange', () => {
     els.forbiddenBanner.classList.contains('hidden') &&
     !appState.eventSource
   ) {
-    connectStream();
+    connectStream({ reason: 'app resumed' });
   }
+});
+
+window.addEventListener('online', () => {
+  recordConnEvent('net', 'Network online event', 'ok');
+  if (
+    !document.hidden &&
+    els.authOverlay.classList.contains('hidden') &&
+    els.forbiddenBanner.classList.contains('hidden') &&
+    !isSessionLive()
+  ) {
+    connectStream({ reason: 'network online' });
+  }
+});
+
+window.addEventListener('offline', () => {
+  recordConnEvent('net', 'Network offline event', 'err');
+  disconnectStream({ disarm: true });
+  setConnPhase('offline', { reason: 'Device offline' });
 });
 
 window.addEventListener('pagehide', () => {
   disconnectStream({ disarm: true });
+  syncConnTelemTicker();
 });
 
 window.addEventListener('pageshow', (e) => {
@@ -4921,7 +6657,7 @@ window.addEventListener('pageshow', (e) => {
     els.forbiddenBanner.classList.contains('hidden') &&
     !appState.eventSource
   ) {
-    connectStream();
+    connectStream({ reason: 'pageshow restore' });
   }
 });
 

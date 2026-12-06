@@ -6,6 +6,7 @@ import {
   computeStateRevision,
   deriveWorkspaceStatus,
   normalizeNotifications,
+  normalizePaneGeometry,
   normalizeSidebarState,
   normalizeTree,
   parseSidebarState,
@@ -218,6 +219,39 @@ test('sanitizeErrorMessage redacts secrets and classifyCmuxError maps failure ca
   assert.equal(classifyCmuxError('invalid password').errorCode, 'bad_password');
   assert.equal(classifyCmuxError('Invalid JSON from cmux tree').errorCode, 'parse_error');
   assert.equal(classifyCmuxError('cmux ping timed out after 3000ms').errorCode, 'timeout');
+});
+
+test('normalizePaneGeometry maps pane columns and rows to all surface refs and ids', () => {
+  const geom = normalizePaneGeometry({
+    panes: [
+      {
+        ref: 'pane:1',
+        columns: 118,
+        rows: 44,
+        surface_refs: ['surface:1', 'surface:2'],
+        surface_ids: ['UUID-1', 'UUID-2'],
+        selected_surface_ref: 'surface:1',
+      },
+      {
+        ref: 'pane:2',
+        cols: 160,
+        height: 50,
+        surfaces: [{ ref: 'surface:3', id: 'UUID-3' }],
+      },
+      {
+        ref: 'pane:invalid',
+        columns: 0,
+        surface_refs: ['surface:99'],
+      },
+    ],
+  });
+
+  assert.deepEqual(geom.get('surface:1'), { columns: 118, rows: 44 });
+  assert.deepEqual(geom.get('surface:2'), { columns: 118, rows: 44 });
+  assert.deepEqual(geom.get('UUID-1'), { columns: 118, rows: 44 });
+  assert.deepEqual(geom.get('surface:3'), { columns: 160, rows: 50 });
+  assert.deepEqual(geom.get('UUID-3'), { columns: 160, rows: 50 });
+  assert.equal(geom.has('surface:99'), false);
 });
 
 test('RealCmuxClient startEventStream survives missing binary cleanly and stops without leaks', async () => {

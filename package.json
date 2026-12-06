@@ -11,6 +11,7 @@
   "scripts": {
     "start": "node src/index.ts",
     "start:mock": "MOCK_MODE=1 node src/index.ts",
+    "setup:termprism": "node scripts/setup-termprism.mjs",
     "build:app": "./scripts/build-macos-app.sh",
     "test": "node --test tests/*.test.ts"
   }

@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { TermPrismModelId } from './types.ts';
 
 export type CookieSecureMode = 'auto' | 'true' | 'false';
 
@@ -24,6 +25,8 @@ export interface AppConfig {
   publicDir: string;
   pushStatePath?: string;
   sessionStatePath?: string;
+  termprismDir?: string;
+  termprismModel: TermPrismModelId;
 }
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -62,6 +65,13 @@ function parseList(raw: string | undefined): string[] {
     .filter(Boolean);
 }
 
+function parseTermPrismModel(raw: string | undefined): TermPrismModelId {
+  const normalized = raw?.trim().toLowerCase();
+  if (normalized === 'v3-small' || normalized === 'small') return 'v3-small';
+  if (normalized === 'v3-tiny' || normalized === 'v3') return 'v3-tiny';
+  return 'v4-tiny';
+}
+
 export function isLoopbackHost(host: string): boolean {
   const h = host.trim().toLowerCase();
   return h === '127.0.0.1' || h === 'localhost' || h === '::1';
@@ -89,6 +99,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     publicDir: path.resolve(__dirname, '..', 'public'),
     pushStatePath: env.PUSH_STATE_PATH?.trim() || undefined,
     sessionStatePath: env.SESSION_STATE_PATH?.trim() || undefined,
+    termprismDir: env.TERMPRISM_DIR?.trim() || undefined,
+    termprismModel: parseTermPrismModel(env.TERMPRISM_MODEL),
   };
 }
 

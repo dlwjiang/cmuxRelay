@@ -994,3 +994,75 @@ test('bridge version matches PWA UI_VERSION and service worker cache version', a
 
   await bridge.stop();
 });
+
+test('SSE same-tab zombie eviction respects ownership, exposes heartbeatMs, and preserves MAX_SSE_CLIENTS', async () => {
+  const config = loadConfig({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    MOCK_MODE: '1',
+    TRUST_TAILSCALE_IDENTITY: '1',
+    MAX_SSE_CLIENTS: '1',
+    MAX_SSE_PER_IDENTITY: '1',
+  });
+  const bridge = createBridgeServer(config, new MockCmuxClient());
+
+  const aliceHeaders = { 'Tailscale-User-Login': 'alice@example.com' };
+  const bobHeaders = { 'Tailscale-User-Login': 'bob@example.com' };
+
+  // 1. Connect initial stream with tabId=tab-alpha and read ready frame
+  const sse1 = createMockReqRes('/api/events?tabId=tab-alpha', { headers: aliceHeaders });
+  let sse1Body = '';
+  sse1.resStream.on('data', (chunk) => {
+    sse1Body += chunk.toString('utf8');
+  });
+  await bridge.handleRequest(sse1.req, sse1.res);
+  assert.equal(sse1.getStatus(), 200);
+  const readyMatch1 = sse1Body.match(/event: ready\ndata: (.+)\n\n/);
+  assert.ok(readyMatch1, 'expected initial ready SSE frame');
+  const ready1 = JSON.parse(readyMatch1[1]);
+  assert.equal(ready1.heartbeatMs, 15_000);
+  assert.ok(typeof ready1.clientId === 'string' && ready1.clientId.length > 0);
+
+  // 2. Different identity trying to hijack tabId or replace clientId must hit 429 and NOT evict Alice
+  const hijackTab = await dispatch(bridge, '/api/events?tabId=tab-alpha', { headers: bobHeaders });
+  assert.equal(hijackTab.status, 429);
+  const hijackReplace = await dispatch(
+    bridge,
+    `/api/events?replace=${encodeURIComponent(ready1.clientId)}`,
+    { headers: bobHeaders }
+  );
+  assert.equal(hijackReplace.status, 429);
+  assert.equal(sse1.resStream.writableEnded, false);
+
+  // 3. Same owner with a DIFFERENT tabId still hits MAX_SSE_CLIENTS=1 -> 429
+  const otherTab = await dispatch(bridge, '/api/events?tabId=tab-beta', { headers: aliceHeaders });
+  assert.equal(otherTab.status, 429);
+  assert.equal(sse1.resStream.writableEnded, false);
+
+  // 4. Same owner reconnecting with the SAME tabId evicts zombie sse1 and succeeds (200)
+  const sse2 = createMockReqRes('/api/events?tabId=tab-alpha', { headers: aliceHeaders });
+  let sse2Body = '';
+  sse2.resStream.on('data', (chunk) => {
+    sse2Body += chunk.toString('utf8');
+  });
+  await bridge.handleRequest(sse2.req, sse2.res);
+  assert.equal(sse2.getStatus(), 200);
+  assert.equal(sse1.resStream.writableEnded, true);
+  const readyMatch2 = sse2Body.match(/event: ready\ndata: (.+)\n\n/);
+  assert.ok(readyMatch2);
+  const ready2 = JSON.parse(readyMatch2[1]);
+  assert.notEqual(ready2.clientId, ready1.clientId);
+
+  // 5. Same owner reconnecting via explicit replace=<prevClientId> evicts sse2 and succeeds (200)
+  const sse3 = createMockReqRes(
+    `/api/events?tabId=tab-gamma&replace=${encodeURIComponent(ready2.clientId)}`,
+    { headers: aliceHeaders }
+  );
+  await bridge.handleRequest(sse3.req, sse3.res);
+  assert.equal(sse3.getStatus(), 200);
+  assert.equal(sse2.resStream.writableEnded, true);
+
+  sse3.req.emit('close');
+  sse3.resStream.end();
+  await bridge.stop();
+});
