@@ -9,6 +9,15 @@ export const DEFAULT_TERMPRISM_DIR = path.join(os.homedir(), '.local', 'share', 
 export const ORT_WEB_VERSION = '1.31.1';
 
 export const TERMPRISM_MODELS = {
+  'v5-tiny': {
+    id: 'v5-tiny',
+    filename: 'termprism_v5_tiny_int8.onnx',
+    sha256: '448e6ab2e1257d2e91d6182012e85449b2c6cc84a32646bc6fe5eb589beef116',
+    urls: [
+      'https://huggingface.co/dlwj/termprism-v5/resolve/main/termprism_v5_tiny_int8.onnx',
+      'https://huggingface.co/dlwj/termprism-v4/resolve/main/termprism_v5_tiny_int8.onnx',
+    ],
+  },
   'v4-tiny': {
     id: 'v4-tiny',
     filename: 'termprism_v4_tiny_int8.onnx',
@@ -67,7 +76,8 @@ export function normalizeTermPrismModel(raw) {
   const value = String(raw || '').trim().toLowerCase();
   if (value === 'v3-small' || value === 'small') return 'v3-small';
   if (value === 'v3-tiny' || value === 'v3') return 'v3-tiny';
-  return 'v4-tiny';
+  if (value === 'v4-tiny' || value === 'v4') return 'v4-tiny';
+  return 'v5-tiny';
 }
 
 async function sha256File(filePath) {
@@ -122,7 +132,7 @@ async function downloadVerifiedFile(spec, destDir, { force = false, onProgress }
 
 export async function downloadTermPrismAssets({
   dir = DEFAULT_TERMPRISM_DIR,
-  model = 'v4-tiny',
+  model = 'v5-tiny',
   force = false,
   onProgress,
 } = {}) {
@@ -140,7 +150,7 @@ export async function downloadTermPrismAssets({
 async function main() {
   const args = process.argv.slice(2);
   let dir = process.env.TERMPRISM_DIR?.trim() || DEFAULT_TERMPRISM_DIR;
-  let model = normalizeTermPrismModel(process.env.TERMPRISM_MODEL || 'v4-tiny');
+  let model = normalizeTermPrismModel(process.env.TERMPRISM_MODEL || 'v5-tiny');
   let force = false;
 
   for (let i = 0; i < args.length; i++) {
@@ -152,7 +162,7 @@ async function main() {
     } else if (a === '--force') {
       force = true;
     } else if (a === '-h' || a === '--help') {
-      console.log(`Usage: node scripts/setup-termprism.mjs [--model v4-tiny|v3-tiny|v3-small] [--dir <path>] [--force]`);
+      console.log(`Usage: node scripts/setup-termprism.mjs [--model v5-tiny|v4-tiny|v3-tiny|v3-small] [--dir <path>] [--force]`);
       process.exit(0);
     }
   }

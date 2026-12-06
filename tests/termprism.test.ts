@@ -139,7 +139,7 @@ test('TermPrismManager reports unavailable cleanly when TERMPRISM_DIR is empty',
     assert.equal(status.ok, true);
     assert.equal(status.available, false);
     assert.equal(status.loaded, false);
-    assert.equal(status.model, 'v4-tiny');
+    assert.equal(status.model, 'v5-tiny');
 
     const badRes = await dispatch(bridge, '/api/termprism/parse', {
       method: 'POST',
@@ -201,7 +201,9 @@ test('TermPrismManager runs real local ONNX inference, incremental caching, and 
     const parsed = JSON.parse(parseRes.body);
     assert.equal(parsed.ok, true);
     assert.ok(Array.isArray(parsed.blocks) && parsed.blocks.length >= 3);
-    assert.equal(parsed.stats.model, 'v4-tiny');
+    assert.equal(parsed.irVersion, 5);
+    assert.equal(parsed.stats.model, 'v5-tiny');
+    assert.equal(parsed.stats.irVersion, 5);
     assert.equal(parsed.stats.cacheHit, false);
 
     // 2. Second identical parse hits result cache immediately
@@ -239,10 +241,11 @@ test('TermPrismManager runs real local ONNX inference, incremental caching, and 
 
     const prismFrame = frames.find((f) => f.event === 'prism');
     assert.ok(prismFrame, 'Expected prism SSE frame');
-    const prismData = prismFrame.data as { surfaceRef: string; blocks: unknown[]; stats: { model: string } };
+    const prismData = prismFrame.data as { surfaceRef: string; irVersion?: number; blocks: unknown[]; stats: { model: string } };
     assert.equal(prismData.surfaceRef, 'surface:1');
+    assert.equal(prismData.irVersion, 5);
     assert.ok(Array.isArray(prismData.blocks) && prismData.blocks.length > 0);
-    assert.equal(prismData.stats.model, 'v4-tiny');
+    assert.equal(prismData.stats.model, 'v5-tiny');
 
     // 4. Toggle prism off then back on via POST /api/events/select fast path
     const offRes = await dispatch(bridge, '/api/events/select', {
@@ -359,8 +362,8 @@ test('TermPrism propagates paneWidth, strips composer rails at wide widths, and 
       'Expected 160-col composer rails to be stripped as chrome'
     );
     assert.ok(
-      visibleBlocks.some((b) => b.role === 'prompt' && b.text.trim() === '>'),
-      'Expected composer prompt block to be preserved'
+      visibleBlocks.some((b) => (b.role === 'hud' || b.role === 'prompt') && b.text.trim() === '>'),
+      'Expected composer prompt block to be preserved as hud/prompt'
     );
 
     // 2. Changing paneWidth busts result cache and updates stream geometry
@@ -437,11 +440,11 @@ test('TermPrism propagates paneWidth, strips composer rails at wide widths, and 
       'Expected resized 160-col SSE prism output to strip composer rails'
     );
 
-    // 4. v4-tiny emits clean sibling @prose list blocks and preserves rules inside fenced code blocks
+    // 4. v5-tiny emits native @list_item blocks and preserves rules inside fenced code blocks
     const listAndFenceSample = [
       'Here is the summary:',
       '1. Runtime sync: Pulled canonical runtime with diff/fence preservation.',
-      '2. Model upgrade: Switched default ONNX weights to v4-tiny.',
+      '2. Model upgrade: Switched default ONNX weights to v5-tiny.',
       '• Lead-in alpha: Verified sibling bullet boundaries.',
       '• Lead-in beta: Verified zero false widgets.',
       '```text',
@@ -450,35 +453,37 @@ test('TermPrism propagates paneWidth, strips composer rails at wide widths, and 
       '```',
     ].join('\n');
 
-    const v4Res = await dispatch(bridge, '/api/termprism/parse', {
+    const v5Res = await dispatch(bridge, '/api/termprism/parse', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
-        surface: 'surface:v4-lists',
+        surface: 'surface:v5-lists',
         text: listAndFenceSample,
         paneWidth: 100,
       }),
     });
-    assert.equal(v4Res.status, 200);
-    const v4Parsed = JSON.parse(v4Res.body) as {
+    assert.equal(v5Res.status, 200);
+    const v5Parsed = JSON.parse(v5Res.body) as {
       ok: boolean;
-      blocks: Array<{ role: string; text: string }>;
+      irVersion?: number;
+      blocks: Array<{ role: string; text: string; listItem?: { marker: string; ordered: boolean; level: number } }>;
       stats: { model: string };
     };
-    assert.equal(v4Parsed.stats.model, 'v4-tiny');
-    const proseBlocks = v4Parsed.blocks.filter((b) => b.role === 'prose');
+    assert.equal(v5Parsed.stats.model, 'v5-tiny');
+    assert.equal(v5Parsed.irVersion, 5);
+    const listBlocks = v5Parsed.blocks.filter((b) => b.role === 'list_item');
     assert.ok(
-      proseBlocks.some((b) => b.text.includes('1. Runtime sync:')) &&
-        proseBlocks.some((b) => b.text.includes('2. Model upgrade:')),
-      'Expected numbered list items to emit as @prose blocks'
+      listBlocks.some((b) => b.text.includes('1. Runtime sync:') && b.listItem?.ordered === true) &&
+        listBlocks.some((b) => b.text.includes('2. Model upgrade:') && b.listItem?.ordered === true),
+      'Expected numbered list items to emit as @list_item blocks'
     );
     assert.ok(
-      proseBlocks.some((b) => b.text.includes('Lead-in alpha:')) &&
-        proseBlocks.some((b) => b.text.includes('Lead-in beta:')),
-      'Expected bullet list items to emit as @prose blocks'
+      listBlocks.some((b) => b.text.includes('Lead-in alpha:') && b.listItem?.ordered === false) &&
+        listBlocks.some((b) => b.text.includes('Lead-in beta:') && b.listItem?.ordered === false),
+      'Expected bullet list items to emit as @list_item blocks'
     );
     assert.ok(
-      v4Parsed.blocks.some(
+      v5Parsed.blocks.some(
         (b) => b.role === 'code_diff' && b.text.includes('────────────────────────────────────────')
       ),
       'Expected horizontal rule inside fenced code block to stay preserved as code_diff'
@@ -516,6 +521,200 @@ test('TermPrism propagates paneWidth, strips composer rails at wide widths, and 
     assert.equal(sub1.indent, 6);
     assert.equal(item2.indent, 2);
     assert.equal(sub2.indent, 6);
+
+    // 6. Shaded ANSI background prompt lines emit native @user_turn with bgKind: 'neutral', and dividers/tool summaries carry v5 metadata
+    const bgPromptSample = [
+      '\x1b[48;5;236m\x1b[34m>\x1b[39m can we add version tracking?\x1b[0m',
+      '─── Conversation compacted ───',
+      '● Explored 1 file (index.html)',
+      '\x1b[2m… 18 more actions (17 reads, 1 command) …\x1b[0m',
+      'Added synced version reporting across UI and bridge.',
+    ].join('\n');
+    const bgRes = await dispatch(bridge, '/api/termprism/parse', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        surface: 'surface:v5-bg-prompt',
+        text: bgPromptSample,
+        paneWidth: 100,
+      }),
+    });
+    assert.equal(bgRes.status, 200);
+    const bgParsed = JSON.parse(bgRes.body) as {
+      ok: boolean;
+      blocks: Array<{
+        role: string;
+        text: string;
+        hasBg?: boolean;
+        bgKind?: string;
+        isDim?: boolean;
+        divider?: { label: string };
+        toolCall?: { kind: string; count: number | null };
+      }>;
+    };
+    const shadedBlock = bgParsed.blocks.find((b) => b.text.includes('can we add version tracking?'));
+    const dividerBlock = bgParsed.blocks.find((b) => b.role === 'divider');
+    const summaryToolBlock = bgParsed.blocks.find((b) => b.text.includes('18 more actions'));
+    const plainBlock = bgParsed.blocks.find((b) => b.text.includes('Added synced version reporting'));
+    assert.ok(shadedBlock && plainBlock, 'Expected both shaded prompt and plain prose blocks');
+    assert.equal(shadedBlock.role, 'user_turn');
+    assert.equal(shadedBlock.hasBg, true);
+    assert.equal(shadedBlock.bgKind, 'neutral');
+    assert.equal(plainBlock.hasBg, undefined);
+    assert.ok(dividerBlock, 'Expected native v5 @divider block');
+    assert.equal(dividerBlock.divider?.label, 'Conversation compacted');
+    assert.ok(summaryToolBlock, 'Expected collapsed actions summary block');
+    assert.equal(summaryToolBlock.role, 'tool_call');
+    assert.equal(summaryToolBlock.toolCall?.kind, 'summary');
+    assert.equal(summaryToolBlock.isDim, true);
+
+    // 7. Checklist items emit native @checklist_item with states, and bare `>` + `esc to cancel` emit as separate @hud blocks
+    const checklistSample = [
+      '⡇ 3/5 steps · Synchronizing preset selection states across ... 1m 19s',
+      '└  ✓ Inspect CSS and JS bindings',
+      '   ✓ Update CSS for streamlined layout',
+      '   ● Simplify HTML body and Studio chrome',
+      '   ○ Verify syntax, IDs, and lab checks',
+      '>',
+      'esc to cancel                       auto · Gemini 4 Neon · high',
+    ].join('\n');
+    const clRes = await dispatch(bridge, '/api/termprism/parse', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        surface: 'surface:v5-checklist-breaks',
+        text: checklistSample,
+        paneWidth: 100,
+      }),
+    });
+    assert.equal(clRes.status, 200);
+    const clParsed = JSON.parse(clRes.body) as {
+      ok: boolean;
+      hud?: { hints: string[]; statusLines: string[] };
+      blocks: Array<{ role: string; text: string; checklistItem?: { state: string; marker: string } }>;
+    };
+    const inspectBlock = clParsed.blocks.find((b) => b.text.includes('Inspect CSS and JS bindings'));
+    const updateBlock = clParsed.blocks.find((b) => b.text.includes('Update CSS for streamlined layout'));
+    const simplifyBlock = clParsed.blocks.find((b) => b.text.includes('Simplify HTML body'));
+    const verifyBlock = clParsed.blocks.find((b) => b.text.includes('Verify syntax, IDs'));
+    assert.ok(inspectBlock && updateBlock && simplifyBlock && verifyBlock, 'Expected all checklist items');
+    assert.equal(inspectBlock.role, 'checklist_item');
+    assert.equal(inspectBlock.checklistItem?.state, 'done');
+    assert.equal(simplifyBlock.role, 'checklist_item');
+    assert.equal(simplifyBlock.checklistItem?.state, 'active');
+    assert.equal(verifyBlock.role, 'checklist_item');
+    assert.equal(verifyBlock.checklistItem?.state, 'pending');
+    assert.ok(!inspectBlock.text.includes('Update CSS'), 'Checklist items must not unwrap together');
+    assert.ok(!simplifyBlock.text.includes('Verify syntax'), 'Active and pending checklist items must stay separate');
+    const footerBlock = clParsed.blocks.find((b) => b.text.includes('esc to cancel'));
+    assert.ok(footerBlock, 'Expected esc to cancel footer block');
+    assert.equal(footerBlock.role, 'hud');
+    assert.ok(!footerBlock.text.trimStart().startsWith('>'), 'Footer must not merge with bare > prompt');
+    assert.ok(clParsed.hud && clParsed.hud.hints.some((h) => h.includes('esc to cancel')));
+
+    sse.req.destroy();
+  } finally {
+    await bridge.stop();
+  }
+});
+
+test('parseAnsiLine tracks ANSI background kind without altering foreground neural styles', async () => {
+  const runtimeMod = (await import('../vendor/termprism/termprism_runtime.mjs')) as {
+    parseAnsiLine: (line: string) => {
+      plain: string;
+      styles: number[][];
+      bgFlags: number[];
+      bgKinds: number[];
+    };
+  };
+  const shaded = runtimeMod.parseAnsiLine('\x1b[48;5;236m\x1b[34m> hi\x1b[49m plain\x1b[0m');
+  assert.equal(shaded.plain, '> hi plain');
+  // First 4 chars ("> hi") have neutral bg (bgFlags=1, bgKinds=1); chars after SGR 49 (" plain") clear bg
+  assert.equal(shaded.bgFlags[0], 1);
+  assert.equal(shaded.bgKinds[0], 1);
+  assert.equal(shaded.bgFlags[3], 1);
+  assert.equal(shaded.bgFlags[5], 0);
+  assert.equal(shaded.bgKinds[5], 0);
+  // Foreground neural feature vector remains 5-element tuple
+  assert.equal(shaded.styles[0].length, 5);
+});
+
+test('TermPrism worker coalesces burst frames to latest state and auto-respawns after crash', async (t) => {
+  const manager = new TermPrismManager();
+  if (!manager.getStatus().available) {
+    t.skip('TermPrism binary assets not installed locally');
+    return;
+  }
+
+  try {
+    // 1. Warm up worker thread
+    const warm = await manager.parseSurface('surface:burst', 'Initial warm frame');
+    assert.ok(warm.blocks.length >= 1);
+    assert.equal(manager.getRuntimeCounters().workerStarts, 1);
+    assert.equal(manager.getRuntimeCounters().workerReady, true);
+
+    // 2. Fire 4 distinct snapshots concurrently on the same surface:
+    // frame 1 executes immediately; frames 2 & 3 coalesce into frame 4 (trailing latest guaranteed)
+    const f1 = manager.parseSurface('surface:burst', '> turn 1\n● Explored 1 file (a.ts)\nFrame one output.');
+    const f2 = manager.parseSurface('surface:burst', '> turn 2\n● Explored 1 file (b.ts)\nFrame two output.');
+    const f3 = manager.parseSurface('surface:burst', '> turn 3\n● Explored 1 file (c.ts)\nFrame three output.');
+    const f4 = manager.parseSurface('surface:burst', '> turn 4\n● Explored 1 file (d.ts)\nFrame four final output.');
+
+    const [r1, r2, r3, r4] = await Promise.all([f1, f2, f3, f4]);
+    assert.ok(r1.blocks.some((b) => b.text.includes('Frame one output')));
+    assert.ok(r4.blocks.some((b) => b.text.includes('Frame four final output')));
+    assert.equal(r2.hash, r4.hash, 'Superseded queued parse should resolve with latest coalesced result');
+    assert.equal(r3.hash, r4.hash, 'Superseded queued parse should resolve with latest coalesced result');
+    assert.ok(
+      manager.getRuntimeCounters().coalescedSkips >= 2,
+      `Expected >=2 coalesced skips, got ${manager.getRuntimeCounters().coalescedSkips}`
+    );
+
+    // 3. Simulate unexpected worker termination and verify transparent auto-respawn
+    await manager._terminateWorkerForTest();
+    const afterCrash = await manager.parseSurface(
+      'surface:burst',
+      '> after crash\nWorker respawned cleanly and parsed this line.'
+    );
+    assert.ok(afterCrash.blocks.some((b) => b.text.includes('Worker respawned cleanly')));
+    assert.equal(manager.getRuntimeCounters().workerStarts, 2);
+  } finally {
+    await manager.dispose();
+  }
+});
+
+test('POST /api/events/select supports fast-path SSE liveness ping for quick resume', async () => {
+  const config = loadConfig({
+    MOCK_MODE: '1',
+    ALLOW_INSECURE_OPEN: '1',
+  });
+  const bridge = createBridgeServer(config, new MockCmuxClient());
+
+  try {
+    const sse = createMockReqRes('/api/events?workspace=workspace:1&surface=surface:1&brief=0&delta=1&events=0&prism=0');
+    let sseBuf = '';
+    sse.resStream.on('data', (chunk) => {
+      sseBuf += Buffer.from(chunk).toString('utf8');
+    });
+    await bridge.handleRequest(sse.req, sse.res);
+
+    const readyFrame = parseSseFrames(sseBuf).find((f) => f.event === 'ready');
+    assert.ok(readyFrame, 'Expected ready frame');
+    const clientId = (readyFrame.data as { clientId: string }).clientId;
+    const pingsBefore = parseSseFrames(sseBuf).filter((f) => f.event === 'ping').length;
+
+    const pingRes = await dispatch(bridge, '/api/events/select', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ clientId, ping: true }),
+    });
+    assert.equal(pingRes.status, 200);
+    const pingBody = JSON.parse(pingRes.body) as { ok: boolean; pinged: boolean };
+    assert.equal(pingBody.ok, true);
+    assert.equal(pingBody.pinged, true);
+
+    const pingsAfter = parseSseFrames(sseBuf).filter((f) => f.event === 'ping').length;
+    assert.equal(pingsAfter, pingsBefore + 1, 'Expected immediate SSE ping frame on the live stream');
 
     sse.req.destroy();
   } finally {

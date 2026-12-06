@@ -971,6 +971,8 @@ test('bridge version matches PWA UI_VERSION and service worker cache version', a
   assert.match(appJs, new RegExp(`const UI_VERSION = '${BRIDGE_VERSION}';`));
   assert.match(swJs, new RegExp(`const CACHE_NAME = 'cmux-remote-${BRIDGE_VERSION}';`));
   assert.ok(indexHtml.includes(`Relay ${BRIDGE_VERSION}`));
+  assert.ok(indexHtml.includes(`/styles.css?v=${BRIDGE_VERSION}`));
+  assert.ok(indexHtml.includes(`/app.js?v=${BRIDGE_VERSION}`));
 
   const config = loadConfig({
     HOST: '127.0.0.1',
@@ -979,6 +981,11 @@ test('bridge version matches PWA UI_VERSION and service worker cache version', a
     MOCK_MODE: '1',
   });
   const bridge = createBridgeServer(config, new MockCmuxClient());
+  const indexRes = await dispatch(bridge, '/');
+  assert.match(String(indexRes.headers['cache-control'] || ''), /no-store/);
+  const swRes = await dispatch(bridge, '/sw.js');
+  assert.match(String(swRes.headers['cache-control'] || ''), /no-store/);
+
   const health = JSON.parse((await dispatch(bridge, '/api/health')).body);
   assert.equal(health.bridgeVersion, BRIDGE_VERSION);
 

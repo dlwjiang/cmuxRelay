@@ -70,7 +70,9 @@ const STATE_CACHE_TTL_MS = 5000;
 const MIN_STATE_REFRESH_MS = 750;
 const MAX_SSE_BUFFER_BYTES = 1024 * 1024;
 const MAX_SSE_STALL_MS = 10_000;
-const IDLE_POLLS_BEFORE_BACKOFF = 5;
+const IDLE_POLLS_BEFORE_BACKOFF = 8;
+const ACTIVE_STREAM_PROBE_YIELD_MS = 2000;
+const PRISM_STREAM_MIN_INTERVAL_MS = 450;
 const SHUTDOWN_DEADLINE_MS = 2000;
 const SURFACE_PROBE_TTL_MS = 8000;
 const SURFACE_PROBE_FAILURE_BACKOFF_MS = 15_000;
@@ -123,6 +125,13 @@ interface SseClient {
   lastPrismHash?: string;
   lastPrismPaneWidth?: number | null;
   lastPrismRev?: number;
+  lastPrismSentAt: number;
+  prismTimer?: NodeJS.Timeout | null;
+  pendingPrismInput?: {
+    rawScreen: ScreenSnapshot;
+    rev: number;
+    force: boolean;
+  };
   draining: boolean;
   stalledSince: number | null;
   pendingStateFrame?: string;
@@ -167,6 +176,8 @@ interface ScreenKeyState {
   lastLines?: string[];
   lastSnapshot?: ScreenSnapshot;
   unchangedCount: number;
+  rateLimitLevel: number;
+  lastChangedAt: number;
   nextPollAt: number;
 }
 
@@ -1072,7 +1083,12 @@ export function createBridgeServer(
       if (sub.surface) watchedSurfaces.add(sub.surface);
     }
 
-    const probesPaused = !opts.awaitProbes && now < probeRateLimitPauseUntil;
+    const hasActivelyStreamingWatcher = Array.from(screenStates.values()).some(
+      (st) => st.lastChangedAt > 0 && now - st.lastChangedAt < ACTIVE_STREAM_PROBE_YIELD_MS
+    );
+    const probesPaused =
+      !opts.awaitProbes &&
+      (now < probeRateLimitPauseUntil || (!opts.force && hasActivelyStreamingWatcher));
 
     for (const ws of rawSnap.workspaces) {
       for (const surf of ws.surfaces) {
@@ -1137,8 +1153,17 @@ export function createBridgeServer(
     return applyActivityAndFinalize(rawSnap, false);
   }
 
+  function clearSubscriberPrismTimer(sub: SseClient): void {
+    if (sub.prismTimer) {
+      clearTimeout(sub.prismTimer);
+      sub.prismTimer = null;
+    }
+    sub.pendingPrismInput = undefined;
+  }
+
   function dropSseClient(sub: SseClient): void {
     if (!sseClients.delete(sub.id)) return;
+    clearSubscriberPrismTimer(sub);
     sseClientsByToken.delete(sub.clientId);
     pruneUnusedWatchers();
     try {
@@ -1481,6 +1506,8 @@ export function createBridgeServer(
         burstDelays: [],
         lastRev: 0,
         unchangedCount: 0,
+        rateLimitLevel: 0,
+        lastChangedAt: 0,
         nextPollAt: 0,
       };
       screenStates.set(key, st);
@@ -1543,7 +1570,7 @@ export function createBridgeServer(
     writeRawSse(sub, errFrame, 'screen');
   }
 
-  function deliverPrismToSubscriber(
+  function executePrismDelivery(
     sub: SseClient,
     rawScreen: ScreenSnapshot,
     rev: number,
@@ -1580,21 +1607,34 @@ export function createBridgeServer(
         ) {
           return;
         }
-        if (sub.lastScreenHash && sub.lastScreenHash !== targetHash) {
+        const effectiveHash = parsed.hash || targetHash;
+        const resolvedPaneWidth = parsed.stats.paneWidth ?? targetPaneWidth;
+        if (sub.lastScreenHash && sub.lastScreenHash !== effectiveHash) {
+          return;
+        }
+        if (
+          !force &&
+          sub.lastPrismSurface === targetSurface &&
+          sub.lastPrismHash === effectiveHash &&
+          sub.lastPrismPaneWidth === resolvedPaneWidth
+        ) {
           return;
         }
         sub.lastPrismSurface = targetSurface;
-        sub.lastPrismHash = targetHash;
-        sub.lastPrismPaneWidth = targetPaneWidth;
+        sub.lastPrismHash = effectiveHash;
+        sub.lastPrismPaneWidth = resolvedPaneWidth;
         sub.lastPrismRev = rev;
+        sub.lastPrismSentAt = Date.now();
         const frame = formatSseFrame('prism', {
           surfaceRef: targetSurface,
-          hash: targetHash,
-          paneWidth: parsed.stats.paneWidth ?? targetPaneWidth,
+          hash: effectiveHash,
+          paneWidth: resolvedPaneWidth,
           rev,
           epoch: bridgeEpoch,
           selectionGen: targetGen,
+          ...(parsed.irVersion !== undefined ? { irVersion: parsed.irVersion } : {}),
           blocks: parsed.blocks,
+          ...(parsed.hud ? { hud: parsed.hud } : {}),
           stats: parsed.stats,
         });
         writeRawSse(sub, frame, 'prism');
@@ -1622,6 +1662,52 @@ export function createBridgeServer(
           'prism'
         );
       });
+  }
+
+  function deliverPrismToSubscriber(
+    sub: SseClient,
+    rawScreen: ScreenSnapshot,
+    rev: number,
+    force = false
+  ): void {
+    if (shuttingDown || !sub.wantPrism || !sseClients.has(sub.id)) return;
+    if (!termprism.getStatus().available) return;
+    const targetPaneWidth = rawScreen.paneWidth ?? null;
+    if (
+      !force &&
+      sub.lastPrismSurface === rawScreen.surfaceRef &&
+      sub.lastPrismHash === rawScreen.hash &&
+      sub.lastPrismPaneWidth === targetPaneWidth
+    ) {
+      return;
+    }
+
+    const sameSurfaceAndWidth =
+      sub.lastPrismSurface === rawScreen.surfaceRef &&
+      sub.lastPrismPaneWidth === targetPaneWidth;
+    const elapsedSinceLast = Date.now() - sub.lastPrismSentAt;
+
+    // Immediate delivery on first render, explicit force, surface switch, or geometry change
+    if (force || !sameSurfaceAndWidth || elapsedSinceLast >= PRISM_STREAM_MIN_INTERVAL_MS) {
+      clearSubscriberPrismTimer(sub);
+      executePrismDelivery(sub, rawScreen, rev, force);
+      return;
+    }
+
+    // Rapid consecutive streaming updates on the same surface: coalesce onto a single trailing timer
+    sub.pendingPrismInput = { rawScreen, rev, force };
+    if (!sub.prismTimer) {
+      const waitMs = Math.max(20, PRISM_STREAM_MIN_INTERVAL_MS - elapsedSinceLast);
+      sub.prismTimer = setTimeout(() => {
+        sub.prismTimer = null;
+        const pending = sub.pendingPrismInput;
+        sub.pendingPrismInput = undefined;
+        if (pending) {
+          executePrismDelivery(sub, pending.rawScreen, pending.rev, pending.force);
+        }
+      }, waitMs);
+      sub.prismTimer.unref?.();
+    }
   }
 
   function deliverScreenToSubscriber(
@@ -1766,12 +1852,16 @@ export function createBridgeServer(
           st.lastRev = rev;
           st.lastSnapshot = { ...rawScreen, rev, epoch: bridgeEpoch };
           st.lastLines = linesArr;
+          if (st.rateLimitLevel > 0) {
+            st.rateLimitLevel = Math.max(0, st.rateLimitLevel - 1);
+          }
           if (st.lastHash === rawScreen.hash && !geometryChanged) {
             st.unchangedCount++;
           } else {
             st.lastHash = rawScreen.hash;
             st.unchangedCount = 0;
             if (changed) {
+              st.lastChangedAt = Date.now();
               // Echo observed: cancel remaining post-write burst probes
               st.burstDelays = [];
             }
@@ -1840,11 +1930,15 @@ export function createBridgeServer(
       }
 
       st.burstDelays = [];
-      const interval =
+      const baseInterval =
         st.unchangedCount >= IDLE_POLLS_BEFORE_BACKOFF
           ? config.screenIdlePollMs
           : config.screenPollMs;
-      scheduleWatcherDeadline(st, interval);
+      const adaptiveInterval =
+        st.rateLimitLevel > 0
+          ? Math.min(config.screenIdlePollMs, Math.round(baseInterval * (1 + st.rateLimitLevel * 0.5)))
+          : baseInterval;
+      scheduleWatcherDeadline(st, adaptiveInterval);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const errFrame = formatSseFrame('screen_error', {
@@ -1858,10 +1952,17 @@ export function createBridgeServer(
       }
       st.burstDelays = [];
       if (!shuttingDown && currentSubs.length > 0) {
-        const retryMs = isRateLimitError(err)
-          ? SCREEN_RATE_LIMIT_RETRY_MS
-          : config.screenIdlePollMs;
-        scheduleWatcherDeadline(st, retryMs);
+        if (isRateLimitError(err)) {
+          st.rateLimitLevel = Math.min(4, st.rateLimitLevel + 1);
+          probeRateLimitPauseUntil = Date.now() + SURFACE_PROBE_RATE_LIMIT_PAUSE_MS;
+          const retryMs = Math.min(
+            2500,
+            Math.round(SCREEN_RATE_LIMIT_RETRY_MS * Math.pow(1.5, st.rateLimitLevel - 1))
+          );
+          scheduleWatcherDeadline(st, retryMs);
+        } else {
+          scheduleWatcherDeadline(st, config.screenIdlePollMs);
+        }
       }
     }
   }
@@ -1996,23 +2097,24 @@ export function createBridgeServer(
             ? asset.gzip
             : asset.raw;
 
+      const isNoStoreShell = cleanPath === '/index.html' || cleanPath === '/sw.js';
       const etag = `"${asset.etagBase}-${encoding}"`;
-      const cacheControl =
-        cleanPath === '/index.html' ||
-        cleanPath === '/sw.js' ||
-        cleanPath === '/app.js' ||
-        cleanPath === '/styles.css'
+      const cacheControl = isNoStoreShell
+        ? 'no-store, no-cache, must-revalidate'
+        : cleanPath === '/app.js' || cleanPath === '/styles.css'
           ? 'no-cache'
           : 'public, max-age=300';
 
       const headers: Record<string, string> = {
         'Content-Type': asset.mime,
         'Cache-Control': cacheControl,
-        ETag: etag,
         Vary: 'Accept-Encoding',
         'X-Content-Type-Options': 'nosniff',
         'Referrer-Policy': 'no-referrer',
       };
+      if (!isNoStoreShell) {
+        headers.ETag = etag;
+      }
       if (encoding !== 'identity') {
         headers['Content-Encoding'] = encoding;
       }
@@ -2020,7 +2122,7 @@ export function createBridgeServer(
         headers['X-Frame-Options'] = 'DENY';
       }
 
-      if (etagMatches(req.headers['if-none-match'], etag)) {
+      if (!isNoStoreShell && etagMatches(req.headers['if-none-match'], etag)) {
         res.writeHead(304, headers);
         res.end();
         return;
@@ -2454,6 +2556,7 @@ export function createBridgeServer(
           wantPrism,
           lastStateRevision: initialState.revision,
           lastScreenRev: 0,
+          lastPrismSentAt: 0,
           draining: false,
           stalledSince: null,
           pendingEvents: [],
@@ -2463,6 +2566,7 @@ export function createBridgeServer(
         releasePending();
 
         const cleanup = () => {
+          clearSubscriberPrismTimer(sub);
           sseClients.delete(id);
           sseClientsByToken.delete(clientId);
           pruneUnusedWatchers();
@@ -2546,6 +2650,13 @@ export function createBridgeServer(
           return;
         }
 
+        // Fast-path SSE socket liveness ping (used by iOS PWA quick-resume verification)
+        if (body.ping === true) {
+          writeRawSse(sub, formatSseFrame('ping', { ts: Date.now() }), 'keepalive');
+          sendJson(res, 200, { ok: true, bridgeEpoch, pinged: true });
+          return;
+        }
+
         const nextSurface = asNonEmptyString(body.surface);
         const nextWorkspace = asNonEmptyString(body.workspace);
         const linesRaw =
@@ -2584,6 +2695,7 @@ export function createBridgeServer(
           sub.wantPrism = nextPrism;
           sub.selectionGen = nextGen;
           if (!nextPrism) {
+            clearSubscriberPrismTimer(sub);
             sub.pendingPrismFrame = undefined;
           } else if (nextSurface) {
             const st = screenStates.get(getScreenKey(nextWorkspace, nextSurface, nextLines));
@@ -2612,10 +2724,12 @@ export function createBridgeServer(
         sub.lastScreenHash = undefined;
         sub.lastScreenRev = 0;
         sub.lastScreenLines = undefined;
+        clearSubscriberPrismTimer(sub);
         sub.lastPrismSurface = undefined;
         sub.lastPrismHash = undefined;
         sub.lastPrismPaneWidth = undefined;
         sub.lastPrismRev = undefined;
+        sub.lastPrismSentAt = 0;
         sub.pendingScreen = undefined;
         sub.pendingPrismFrame = undefined;
         metrics.selectSwitches += 1;

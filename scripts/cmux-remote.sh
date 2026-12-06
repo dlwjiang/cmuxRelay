@@ -340,6 +340,45 @@ get_tailscale_url() {
   fi
 }
 
+read_tailscale_state() {
+  local ts_bin="$1"
+  local ts_json
+  ts_json="$(ts_cmd "$ts_bin" status --json 2>/dev/null || true)"
+  if [[ -z "$ts_json" ]]; then
+    printf '\n\n\n'
+    return 0
+  fi
+  local node_bin
+  node_bin="$(find_node)"
+  CMUX_TS_JSON="$ts_json" "$node_bin" -e '
+    try {
+      const s = JSON.parse(process.env.CMUX_TS_JSON || "{}");
+      const state = typeof s.BackendState === "string" ? s.BackendState : "";
+      const authUrl = typeof s.AuthURL === "string" ? s.AuthURL : "";
+      const health = Array.isArray(s.Health)
+        ? s.Health.filter((x) => typeof x === "string" && x.trim()).join(" | ")
+        : "";
+      const clean = (v) => v.replace(/[\r\n]+/g, " ").trim();
+      process.stdout.write(`${clean(state)}\n${clean(authUrl)}\n${clean(health)}\n`);
+    } catch {
+      process.stdout.write("\n\n\n");
+    }
+  '
+}
+
+is_tailscale_network_error() {
+  local msg="$1"
+  [[ "$msg" == *"fetch control key"* ]] \
+    || [[ "$msg" == *"controlplane.tailscale.com"* ]] \
+    || [[ "$msg" == *"EOF"* ]] \
+    || [[ "$msg" == *"i/o timeout"* ]] \
+    || [[ "$msg" == *"connection refused"* ]] \
+    || [[ "$msg" == *"no such host"* ]] \
+    || [[ "$msg" == *"dial tcp"* ]] \
+    || [[ "$msg" == *"context deadline"* ]] \
+    || [[ "$msg" == *"network is unreachable"* ]]
+}
+
 start_tailscale_layer() {
   local ts_bin
   if ! ts_bin="$(find_tailscale)"; then
@@ -367,9 +406,58 @@ start_tailscale_layer() {
       done
     fi
 
-    if ! ts_cmd "$ts_bin" status >/dev/null 2>&1; then
+    # Wait briefly for tailscaled to finish warming up and reconnecting with its saved state
+    # before assuming interactive login is needed.
+    local ts_state="" ts_auth_url="" ts_health=""
+    for _ in $(seq 1 12); do
+      {
+        IFS= read -r ts_state || true
+        IFS= read -r ts_auth_url || true
+        IFS= read -r ts_health || true
+      } < <(read_tailscale_state "$ts_bin")
+      if [[ "$ts_state" == "Running" || "$ts_state" == "Stopped" ]]; then
+        break
+      fi
+      if [[ "$ts_state" == "NeedsLogin" && -n "$ts_auth_url" ]]; then
+        break
+      fi
+      sleep 0.5
+    done
+
+    if [[ "$ts_state" == "Stopped" ]]; then
+      echo "Reconnecting userspace Tailscale..."
+      ts_cmd "$ts_bin" up --timeout=12s >/dev/null 2>&1 || true
+      {
+        IFS= read -r ts_state || true
+        IFS= read -r ts_auth_url || true
+        IFS= read -r ts_health || true
+      } < <(read_tailscale_state "$ts_bin")
+    elif [[ "$ts_state" == "NeedsLogin" ]]; then
+      if is_tailscale_network_error "$ts_health"; then
+        echo "Warning: Userspace Tailscale could not reach controlplane.tailscale.com yet (transient network/proxy error)."
+        echo "  Detail: ${ts_health}"
+        echo "  Bridge is running locally on http://127.0.0.1:${PORT}; tailscaled will keep retrying in the background."
+        return 0
+      fi
       echo "Userspace Tailscale needs one-time login. Opening auth flow..."
-      ts_cmd "$ts_bin" up
+      if ! ts_cmd "$ts_bin" up --timeout=15s; then
+        echo "Warning: Userspace Tailscale login did not complete within 15s. Run Start again once login finishes."
+        return 0
+      fi
+      {
+        IFS= read -r ts_state || true
+        IFS= read -r ts_auth_url || true
+        IFS= read -r ts_health || true
+      } < <(read_tailscale_state "$ts_bin")
+    fi
+
+    if [[ "$ts_state" != "Running" ]]; then
+      echo "Warning: Userspace Tailscale is not connected yet (state: ${ts_state:-unknown})."
+      if [[ -n "$ts_health" ]]; then
+        echo "  Detail: ${ts_health}"
+      fi
+      echo "  Bridge is running locally on http://127.0.0.1:${PORT}; tailscaled will keep retrying in the background."
+      return 0
     fi
   else
     if ! ts_cmd "$ts_bin" status >/dev/null 2>&1; then
@@ -623,10 +711,30 @@ caffeinate_cmd() {
   esac
 }
 
+restart_bridge() {
+  load_config
+
+  stop_process_cleanly "$BRIDGE_PID_FILE" "cmux remote bridge"
+
+  # Keep an already-running userspace tailscaled alive across bridge restarts so we don't
+  # drop the Tailscale session or force a cold controlplane reconnect. Only stop an orphaned
+  # userspace daemon if userspace mode was just disabled.
+  if [[ "$USE_USERSPACE_TAILSCALE" != "1" ]] && is_pid_running "$TS_PID_FILE"; then
+    local ts_bin
+    if ts_bin="$(find_tailscale)" && [[ -S "$TS_SOCK_FILE" ]]; then
+      "$ts_bin" --socket="$TS_SOCK_FILE" serve --https=443 off >/dev/null 2>&1 || true
+    fi
+    stop_process_cleanly "$TS_PID_FILE" "userspace tailscaled"
+    rm -f "$TS_SOCK_FILE"
+  fi
+
+  start_bridge
+}
+
 case "${1:-status}" in
   start) start_bridge ;;
   stop) stop_bridge ;;
-  restart) stop_bridge; start_bridge ;;
+  restart) restart_bridge ;;
   status) status_bridge ;;
   status-json) status_json ;;
   pair-url) pair_url_json ;;

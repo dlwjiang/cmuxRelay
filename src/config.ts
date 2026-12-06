@@ -69,7 +69,8 @@ function parseTermPrismModel(raw: string | undefined): TermPrismModelId {
   const normalized = raw?.trim().toLowerCase();
   if (normalized === 'v3-small' || normalized === 'small') return 'v3-small';
   if (normalized === 'v3-tiny' || normalized === 'v3') return 'v3-tiny';
-  return 'v4-tiny';
+  if (normalized === 'v4-tiny' || normalized === 'v4') return 'v4-tiny';
+  return 'v5-tiny';
 }
 
 export function isLoopbackHost(host: string): boolean {
@@ -90,8 +91,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     allowedTailscaleUsers: parseList(env.ALLOWED_TAILSCALE_USERS),
     allowedHosts: parseList(env.ALLOWED_HOSTS),
     cookieSecure: parseCookieSecure(env.COOKIE_SECURE),
-    screenPollMs: parsePositiveInt(env.SCREEN_POLL_MS, 900),
-    screenIdlePollMs: parsePositiveInt(env.SCREEN_IDLE_POLL_MS, 2500),
+    screenPollMs: parsePositiveInt(env.SCREEN_POLL_MS, 350),
+    screenIdlePollMs: parsePositiveInt(env.SCREEN_IDLE_POLL_MS, 1100),
     statePollMs: parsePositiveInt(env.STATE_POLL_MS, 3000),
     maxSseClients: parsePositiveInt(env.MAX_SSE_CLIENTS, 16),
     maxSsePerIdentity: parsePositiveInt(env.MAX_SSE_PER_IDENTITY, 6),

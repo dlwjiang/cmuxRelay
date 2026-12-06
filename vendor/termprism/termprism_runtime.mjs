@@ -1,18 +1,20 @@
 /**
- * TermPrism Canonical Browser & Node Runtime (v2.1 / v3)
+ * TermPrism Canonical Browser & Node Runtime (v5 Agent-Native IR)
  *
  * Pure ES module (zero external dependencies) providing:
- *   1. Ordered SGR + 256-color / truecolor + non-SGR CSI / OSC-8 terminal parser (`parseAnsiLine`)
+ *   1. Ordered SGR + 256-color / truecolor (fg + bg tint kind + dim gray + hue) + non-SGR CSI / OSC-8 parser (`parseAnsiLine`)
  *   2. Stateful VT100/PTY line-buffer preprocessor (`TerminalPtyBuffer`) for live byte streams
- *   3. LRU-cached pure-JS Byte-Fallback BPE (`ByteBPE`) bit-exact with Python `train_termprism_v3.py`
+ *   3. LRU-cached pure-JS Byte-Fallback BPE (`ByteBPE`) bit-exact with Python trainers (12/13/16-dim aux features)
  *   4. Lossless oversized-line packet splitting (>479 tokens without silent suffix truncation or fake newlines)
- *   5. 6-head TermPrism IR decoder (`decodeLinePredictionsV2`) with structural lossless invariants
- *      + deterministic span extractor (`extractSpansDeterministic`)
+ *   5. 6-head TermPrism IR decoder (`decodeLinePredictionsV2`) with width-gated conservative unwrapping,
+ *      lossless visual metadata (`indent`, `hasBg`, `bgKind`, `isDim`, `ansiStyles`), `user_turn` vs `hud`
+ *      separation (`transcriptBlocks`, `hudBlocks`, `hud`), and structured sub-types (`list_item`,
+ *      `checklist_item`, `divider`, `tool_call`) + deterministic span extractor (`extractSpansDeterministic`)
  *   6. Unlimited-length sliding-window batch runner (`TermPrismEngineV2` / `TermPrismEngine`)
  *   7. Constant-time incremental streaming runner (`TermPrismStream`) bit-exact with batch oracle
  */
 
-export const RUNTIME_VERSION = "3.0.0";
+export const RUNTIME_VERSION = "5.0.0";
 
 export const PAD_ID = 0;
 export const UNK_ID = 1;
@@ -37,6 +39,7 @@ export const ROLES = [
   "prompt",
   "chrome",
 ];
+export const ROLES_V5 = [...ROLES, "user_turn", "hud"];
 export const ACTIONS = [
   "KEEP",
   "STRIP_CHROME",
@@ -112,6 +115,35 @@ function classify256Color(idx) {
   return classifyRgbColor(r, g, b);
 }
 
+function classifyRgbBgKind(r, g, b) {
+  const mx = Math.max(r, g, b);
+  const mn = Math.min(r, g, b);
+  // Neutral grayscale or subtle slate row tint (e.g. #1e2430, #282c34, #333333)
+  if (mx - mn < 26) return 1;
+  // Subtle cool dark slate (low-saturation navy/slate user-turn banner)
+  if (mx <= 68 && mx - mn <= 30 && b >= r && b >= g) return 1;
+  return -1; // chromatic (red/green diff highlight, status badge, selection accent)
+}
+
+function classify256BgKind(idx) {
+  if (idx < 0 || idx > 255) return 0;
+  if (idx === 0 || idx === 7 || idx === 8 || idx === 15 || idx >= 232) return 1;
+  if (idx < 16) return -1;
+  const c = idx - 16;
+  const lv = [0, 95, 135, 175, 215, 255];
+  const r = lv[Math.floor(c / 36)];
+  const g = lv[Math.floor((c % 36) / 6)];
+  const b = lv[c % 6];
+  return classifyRgbBgKind(r, g, b);
+}
+
+function toneToFgHueCat(tone) {
+  if (tone === 6) return 0.5; // cyan
+  if (tone === 4) return 1.0; // blue
+  if (tone === 5) return -1.0; // magenta
+  return 0.0;
+}
+
 function packDisplayStyle(state) {
   const tone = state.tone || 0;
   const bold = state.bd === 1 ? 8 : 0;
@@ -156,6 +188,8 @@ function applySgrSequence(paramStr, state) {
       state.bd = 0;
       state.tone = 0;
       state.dimGray = 0;
+      state.hasBg = 0;
+      state.bgKind = 0;
     } else if (c === 38) {
       // Extended foreground color: consume operand arguments together!
       if (i + 2 < codes.length && codes[i + 1] === 5) {
@@ -176,12 +210,22 @@ function applySgrSequence(paramStr, state) {
         i += 4;
       }
     } else if (c === 48) {
-      // Extended background color: consume operands without touching fg flags!
+      // Extended background color: track hasBg + bgKind without touching fg flags!
       if (i + 2 < codes.length && codes[i + 1] === 5) {
+        state.hasBg = 1;
+        state.bgKind = classify256BgKind(codes[i + 2]);
         i += 2;
       } else if (i + 4 < codes.length && codes[i + 1] === 2) {
+        state.hasBg = 1;
+        state.bgKind = classifyRgbBgKind(codes[i + 2], codes[i + 3], codes[i + 4]);
         i += 4;
       }
+    } else if ((c >= 40 && c <= 47) || (c >= 100 && c <= 107)) {
+      state.hasBg = 1;
+      state.bgKind = c === 40 || c === 47 || c === 100 || c === 107 ? 1 : -1;
+    } else if (c === 49) {
+      state.hasBg = 0;
+      state.bgKind = 0;
     } else if (c === 31 || c === 91) {
       state.fgRed = 1;
       state.fgYellow = 0;
@@ -255,12 +299,18 @@ export function parseAnsiLine(ansiLine, initState = null) {
         bd: initState.bd,
         tone: initState.tone || 0,
         dimGray: initState.dimGray || 0,
+        hasBg: initState.hasBg || 0,
+        bgKind: initState.bgKind || 0,
       }
-    : { fgRed: 0, fgYellow: 0, fgGc: 0, bd: 0, tone: 0, dimGray: 0 };
+    : { fgRed: 0, fgYellow: 0, fgGc: 0, bd: 0, tone: 0, dimGray: 0, hasBg: 0, bgKind: 0 };
 
   const chars = [];
   const styles = [];
   const styleCodes = [];
+  const bgFlags = [];
+  const bgKinds = [];
+  const dimGrayFlags = [];
+  const fgHueVals = [];
   let col = 0;
   let crOverwrites = 0;
 
@@ -277,19 +327,35 @@ export function parseAnsiLine(ansiLine, initState = null) {
       }
       const st = [hasAnsiAnywhere, state.fgRed, state.fgYellow, state.fgGc, state.bd];
       const sc = packDisplayStyle(state);
+      const bg = state.hasBg ? 1 : 0;
+      const bgK = state.hasBg ? state.bgKind || 1 : 0;
+      const dg = state.dimGray || state.bd === -1 ? 1 : 0;
+      const fh = toneToFgHueCat(state.tone);
       if (col < chars.length) {
         chars[col] = ch;
         styles[col] = st;
         styleCodes[col] = sc;
+        bgFlags[col] = bg;
+        bgKinds[col] = bgK;
+        dimGrayFlags[col] = dg;
+        fgHueVals[col] = fh;
       } else {
         while (chars.length < col) {
           chars.push(" ");
           styles.push([hasAnsiAnywhere, 0, 0, 0, 0]);
           styleCodes.push(0);
+          bgFlags.push(0);
+          bgKinds.push(0);
+          dimGrayFlags.push(0);
+          fgHueVals.push(0);
         }
         chars.push(ch);
         styles.push(st);
         styleCodes.push(sc);
+        bgFlags.push(bg);
+        bgKinds.push(bgK);
+        dimGrayFlags.push(dg);
+        fgHueVals.push(fh);
       }
       col++;
     }
@@ -311,16 +377,28 @@ export function parseAnsiLine(ansiLine, initState = null) {
         chars.length = Math.min(chars.length, col);
         styles.length = Math.min(styles.length, col);
         styleCodes.length = Math.min(styleCodes.length, col);
+        bgFlags.length = Math.min(bgFlags.length, col);
+        bgKinds.length = Math.min(bgKinds.length, col);
+        dimGrayFlags.length = Math.min(dimGrayFlags.length, col);
+        fgHueVals.length = Math.min(fgHueVals.length, col);
       } else if (mode === 2) {
         chars.length = 0;
         styles.length = 0;
         styleCodes.length = 0;
+        bgFlags.length = 0;
+        bgKinds.length = 0;
+        dimGrayFlags.length = 0;
+        fgHueVals.length = 0;
         col = 0;
       } else if (mode === 1) {
         for (let k = 0; k < Math.min(col, chars.length); k++) {
           chars[k] = " ";
           styles[k] = [hasAnsiAnywhere, 0, 0, 0, 0];
           styleCodes[k] = 0;
+          bgFlags[k] = 0;
+          bgKinds[k] = 0;
+          dimGrayFlags[k] = 0;
+          fgHueVals[k] = 0;
         }
       }
     } else if (csiFinal === "G") {
@@ -344,6 +422,10 @@ export function parseAnsiLine(ansiLine, initState = null) {
     plainChars: chars,
     styles,
     styleCodes,
+    bgFlags,
+    bgKinds,
+    dimGrayFlags,
+    fgHueVals,
     crOverwrites,
     endState: { ...state },
   };
@@ -363,10 +445,22 @@ export class TerminalPtyBuffer {
   }
 
   reset() {
-    this.rows = [{ chars: [], styles: [], styleCodes: [], hasAnsi: 0, crOverwrites: 0 }];
+    this.rows = [
+      {
+        chars: [],
+        styles: [],
+        styleCodes: [],
+        bgFlags: [],
+        bgKinds: [],
+        dimGrayFlags: [],
+        fgHueVals: [],
+        hasAnsi: 0,
+        crOverwrites: 0,
+      },
+    ];
     this.row = 0;
     this.col = 0;
-    this.sgr = { fgRed: 0, fgYellow: 0, fgGc: 0, bd: 0, tone: 0, dimGray: 0 };
+    this.sgr = { fgRed: 0, fgYellow: 0, fgGc: 0, bd: 0, tone: 0, dimGray: 0, hasBg: 0, bgKind: 0 };
     this.pendingEsc = "";
     this.pendingCr = false;
     this.dirtyFromLine = 0;
@@ -378,7 +472,17 @@ export class TerminalPtyBuffer {
 
   _ensureRow(r) {
     while (this.rows.length <= r) {
-      this.rows.push({ chars: [], styles: [], styleCodes: [], hasAnsi: 0, crOverwrites: 0 });
+      this.rows.push({
+        chars: [],
+        styles: [],
+        styleCodes: [],
+        bgFlags: [],
+        bgKinds: [],
+        dimGrayFlags: [],
+        fgHueVals: [],
+        hasAnsi: 0,
+        crOverwrites: 0,
+      });
     }
     return this.rows[r];
   }
@@ -442,16 +546,28 @@ export class TerminalPtyBuffer {
               cur.chars.length = Math.min(cur.chars.length, this.col);
               cur.styles.length = Math.min(cur.styles.length, this.col);
               cur.styleCodes.length = Math.min(cur.styleCodes.length, this.col);
+              cur.bgFlags.length = Math.min(cur.bgFlags.length, this.col);
+              cur.bgKinds.length = Math.min(cur.bgKinds.length, this.col);
+              cur.dimGrayFlags.length = Math.min(cur.dimGrayFlags.length, this.col);
+              cur.fgHueVals.length = Math.min(cur.fgHueVals.length, this.col);
             } else if (mode === 2) {
               cur.chars.length = 0;
               cur.styles.length = 0;
               cur.styleCodes.length = 0;
+              cur.bgFlags.length = 0;
+              cur.bgKinds.length = 0;
+              cur.dimGrayFlags.length = 0;
+              cur.fgHueVals.length = 0;
               this.col = 0;
             } else if (mode === 1) {
               for (let k = 0; k < Math.min(this.col, cur.chars.length); k++) {
                 cur.chars[k] = " ";
                 cur.styles[k] = [1, 0, 0, 0, 0];
                 cur.styleCodes[k] = 0;
+                cur.bgFlags[k] = 0;
+                cur.bgKinds[k] = 0;
+                cur.dimGrayFlags[k] = 0;
+                cur.fgHueVals[k] = 0;
               }
             }
             this._markDirty(this.row);
@@ -521,19 +637,35 @@ export class TerminalPtyBuffer {
       const cur = this._ensureRow(this.row);
       const st = [cur.hasAnsi, this.sgr.fgRed, this.sgr.fgYellow, this.sgr.fgGc, this.sgr.bd];
       const sc = packDisplayStyle(this.sgr);
+      const bg = this.sgr.hasBg ? 1 : 0;
+      const bgK = this.sgr.hasBg ? this.sgr.bgKind || 1 : 0;
+      const dg = this.sgr.dimGray || this.sgr.bd === -1 ? 1 : 0;
+      const fh = toneToFgHueCat(this.sgr.tone);
       if (this.col < cur.chars.length) {
         cur.chars[this.col] = glyph;
         cur.styles[this.col] = st;
         cur.styleCodes[this.col] = sc;
+        cur.bgFlags[this.col] = bg;
+        cur.bgKinds[this.col] = bgK;
+        cur.dimGrayFlags[this.col] = dg;
+        cur.fgHueVals[this.col] = fh;
       } else {
         while (cur.chars.length < this.col) {
           cur.chars.push(" ");
           cur.styles.push([cur.hasAnsi, 0, 0, 0, 0]);
           cur.styleCodes.push(0);
+          cur.bgFlags.push(0);
+          cur.bgKinds.push(0);
+          cur.dimGrayFlags.push(0);
+          cur.fgHueVals.push(0);
         }
         cur.chars.push(glyph);
         cur.styles.push(st);
         cur.styleCodes.push(sc);
+        cur.bgFlags.push(bg);
+        cur.bgKinds.push(bgK);
+        cur.dimGrayFlags.push(dg);
+        cur.fgHueVals.push(fh);
       }
       this.col++;
       this._markDirty(this.row);
@@ -558,6 +690,10 @@ export class TerminalPtyBuffer {
       plainChars: r.chars,
       styles: r.styles,
       styleCodes: r.styleCodes,
+      bgFlags: r.bgFlags,
+      bgKinds: r.bgKinds,
+      dimGrayFlags: r.dimGrayFlags,
+      fgHueVals: r.fgHueVals,
       crOverwrites: r.crOverwrites,
     }));
   }
@@ -785,12 +921,28 @@ export function encodeParsedLineToPackets(
   tokenizer,
   parsed,
   lineIdx,
-  { paneWidth = null, dropAnsi = false, dropWidth = false, maxLineTokens = 480 } = {}
+  { paneWidth = null, dropAnsi = false, dropWidth = false, maxLineTokens = 480, auxDim = 12 } = {}
 ) {
   const hasWidth = paneWidth !== null && paneWidth > 0 && !dropWidth ? 1.0 : 0.0;
   const wRef = hasWidth ? Number(paneWidth) : 80.0;
-  const { plain, plainChars, styles, styleCodes = null, crOverwrites = 0 } = parsed;
+  const {
+    plain,
+    plainChars,
+    styles,
+    styleCodes = null,
+    bgFlags = null,
+    bgKinds = null,
+    dimGrayFlags = null,
+    fgHueVals = null,
+    crOverwrites = 0,
+  } = parsed;
   const lineStyleCodes = dropAnsi ? null : styleCodes;
+  const lineBgFlags = dropAnsi ? null : bgFlags;
+  const lineBgKinds = dropAnsi ? null : bgKinds;
+  const lineDimGrayFlags = dropAnsi ? null : dimGrayFlags;
+  const lineFgHueVals = dropAnsi ? null : fgHueVals;
+  const wantBgFeat = auxDim >= 13;
+  const wantV5AnsiFeats = auxDim >= 16;
   const lineLen = plainChars.length;
   let indent = 0;
   while (indent < lineLen && plainChars[indent] === " ") indent++;
@@ -802,6 +954,9 @@ export function encodeParsedLineToPackets(
   const packets = [];
 
   if (enc.length === 0) {
+    const emptyFeat = [lenRatio, lenRatio, lenRatio, hasWidth, indentRatio, 1.0, 1.0, 0, 0, 0, 0, 0];
+    if (wantBgFeat) emptyFeat.push(0);
+    if (wantV5AnsiFeats) emptyFeat.push(0, 0, 0);
     packets.push({
       lineIdx,
       chunkIdx: 0,
@@ -809,9 +964,12 @@ export function encodeParsedLineToPackets(
       plain,
       plainChars,
       charStyleCodes: lineStyleCodes,
+      charBgFlags: lineBgFlags,
+      charBgKinds: lineBgKinds,
+      charDimGrayFlags: lineDimGrayFlags,
       crOverwrites,
       tokenIds: [NL_ID],
-      auxFeats: [[lenRatio, lenRatio, lenRatio, hasWidth, indentRatio, 1.0, 1.0, 0, 0, 0, 0, 0]],
+      auxFeats: [emptyFeat],
       charSpans: [[0, 0]],
     });
     return packets;
@@ -828,8 +986,12 @@ export function encodeParsedLineToPackets(
     for (let ti = start; ti < end; ti++) {
       const [tid, c0, c1] = enc[ti];
       const st = dropAnsi || c0 >= styles.length ? [0, 0, 0, 0, 0] : styles[c0];
+      const bg = !dropAnsi && lineBgFlags && c0 < lineBgFlags.length ? (lineBgFlags[c0] ? 1 : 0) : 0;
+      const dg = !dropAnsi && lineDimGrayFlags && c0 < lineDimGrayFlags.length ? (lineDimGrayFlags[c0] ? 1 : 0) : 0;
+      const fh = !dropAnsi && lineFgHueVals && c0 < lineFgHueVals.length ? lineFgHueVals[c0] || 0 : 0;
+      const bk = !dropAnsi && lineBgKinds && c0 < lineBgKinds.length ? lineBgKinds[c0] || 0 : 0;
       tokenIds.push(tid);
-      auxFeats.push([
+      const feat = [
         Math.min(c0 / wRef, 2.0),
         Math.min(c1 / wRef, 2.0),
         lenRatio,
@@ -842,15 +1004,30 @@ export function encodeParsedLineToPackets(
         st[2],
         st[3],
         st[4],
-      ]);
+      ];
+      if (wantBgFeat) feat.push(bg);
+      if (wantV5AnsiFeats) feat.push(dg, fh, bk);
+      auxFeats.push(feat);
       charSpans.push([c0, c1]);
     }
 
     if (isFinalChunk) {
       const lastSt =
         dropAnsi || styles.length === 0 ? [0, 0, 0, 0, 0] : styles[styles.length - 1];
+      const lastBg =
+        !dropAnsi && lineBgFlags && lineBgFlags.length > 0 ? (lineBgFlags[lineBgFlags.length - 1] ? 1 : 0) : 0;
+      const lastDg =
+        !dropAnsi && lineDimGrayFlags && lineDimGrayFlags.length > 0
+          ? lineDimGrayFlags[lineDimGrayFlags.length - 1]
+            ? 1
+            : 0
+          : 0;
+      const lastFh =
+        !dropAnsi && lineFgHueVals && lineFgHueVals.length > 0 ? lineFgHueVals[lineFgHueVals.length - 1] || 0 : 0;
+      const lastBk =
+        !dropAnsi && lineBgKinds && lineBgKinds.length > 0 ? lineBgKinds[lineBgKinds.length - 1] || 0 : 0;
       tokenIds.push(NL_ID);
-      auxFeats.push([
+      const nlFeat = [
         lenRatio,
         lenRatio,
         lenRatio,
@@ -863,7 +1040,10 @@ export function encodeParsedLineToPackets(
         lastSt[2],
         lastSt[3],
         lastSt[4],
-      ]);
+      ];
+      if (wantBgFeat) nlFeat.push(lastBg);
+      if (wantV5AnsiFeats) nlFeat.push(lastDg, lastFh, lastBk);
+      auxFeats.push(nlFeat);
       charSpans.push([lineLen, lineLen]);
     }
 
@@ -874,6 +1054,9 @@ export function encodeParsedLineToPackets(
       plain,
       plainChars,
       charStyleCodes: lineStyleCodes,
+      charBgFlags: lineBgFlags,
+      charBgKinds: lineBgKinds,
+      charDimGrayFlags: lineDimGrayFlags,
       crOverwrites,
       tokenIds,
       auxFeats,
@@ -891,7 +1074,7 @@ export function encodeParsedLineToPackets(
 export function encodeAllLines(
   tokenizer,
   ansiLines,
-  { paneWidth = null, dropAnsi = false, dropWidth = false, maxLineTokens = 480, carryAnsi = false } = {}
+  { paneWidth = null, dropAnsi = false, dropWidth = false, maxLineTokens = 480, carryAnsi = false, auxDim = 12 } = {}
 ) {
   const packets = [];
   let sgrState = null;
@@ -903,6 +1086,7 @@ export function encodeAllLines(
       dropAnsi,
       dropWidth,
       maxLineTokens,
+      auxDim,
     });
     for (const p of linePkts) packets.push(p);
   }
@@ -1421,6 +1605,12 @@ function mergeAdjacentStructuredBlocks(blocks, linePreds = null) {
         startLine: prev.sourceLines[0],
         endLine: prev.sourceLines[prev.sourceLines.length - 1],
       };
+      prev.hasBg = Boolean(prev.hasBg || b.hasBg);
+      if (prev.bgKind !== "chromatic") {
+        if (b.bgKind === "chromatic") prev.bgKind = "chromatic";
+        else if (b.bgKind === "neutral") prev.bgKind = "neutral";
+      }
+      prev.isDim = Boolean(prev.isDim && b.isDim);
       prev.coalesce = false;
     } else {
       merged.push(b);
@@ -1472,13 +1662,297 @@ export function coalesceBlocks(blocks) {
   return out;
 }
 
+const TOOL_KIND_READ_RE = /^(?:read|view|inspect|inspected|open|opened|cat|list|listed|ls|load|loaded|fetch|fetched|webfetch|check|checked|stat|head|tail|show)$/i;
+const TOOL_KIND_RUN_RE = /^(?:ran|run|bash|shell|exec|execute|executed|test|tested|build|built|command|cmd|terminal|eval|pytest|cargo|npm|node|python|git)$/i;
+const TOOL_KIND_EDIT_RE = /^(?:edit|edited|write|wrote|update|updated|create|created|delete|deleted|remove|removed|patch|patched|modify|modified|multiedit|notebookedit|apply|applied|rename|renamed|replace|replaced)$/i;
+const TOOL_KIND_SEARCH_RE = /^(?:search|searched|grep|glob|find|found|explore|explored|websearch|lookup|query|rg|ripgrep|ripgrep_search)$/i;
+
+const ACTION_SUMMARY_META_RE = /^(?:…|\.{3})\s*(\d+)\s+more\s+(?:actions?|steps?|items?|lines?|files?|tools?|edits?|matches?|results?)\b/i;
+const EXPAND_HINT_META_RE = /^\((?:ctrl\+[a-z]|esc\b|tab\b|shift\+tab\b)[^)]{0,40}\)$/i;
+const LABELED_DIVIDER_META_RE = /^(?:[─━═┄┅┈┉╌╍]{2,}\s+(.+?)\s+[─━═┄┅┈┉╌╍]{2,}|-{3,}\s+([A-Za-z0-9].+?)\s+-{3,})$/;
+const CHECKLIST_ITEM_META_RE = /^((?:[└├│╰╭][─━]?\s*)+)?(✓|✔|☑|✅|●|◉|◐|◑|⏳|🔄|○|◎|☐|□|✗|✘|✕|❌|\[[ xX~-]\])\s+(.+)$/;
+const LIST_ITEM_META_RE = /^([•▪◦‣⁃*-]|(?:\d{1,3})[.)])\s+(.+)$/;
+const TOOL_VERB_HEAD_RE = /^(?:[●•⏺◆◇⚡▶]\s+|Tool:\s*)?(Read|Ran|Run|Edit|Edited|Write|Wrote|Create|Created|Update|Updated|Delete|Deleted|Search|Searched|Grep|Glob|Bash|Shell|Fetch|Fetched|List|Listed|Inspect|Inspected|Check|Checked|Explore|Explored|Task|Agent|WebSearch|WebFetch|MultiEdit|NotebookEdit|MCP|View|Open|Patch|Apply)\b/i;
+
+function classifyToolKind(verb) {
+  if (!verb) return "other";
+  if (TOOL_KIND_READ_RE.test(verb)) return "read";
+  if (TOOL_KIND_RUN_RE.test(verb)) return "run";
+  if (TOOL_KIND_EDIT_RE.test(verb)) return "edit";
+  if (TOOL_KIND_SEARCH_RE.test(verb)) return "search";
+  return "other";
+}
+
+function parseToolCallMeta(text) {
+  const t = text.trim();
+  if (!t) return null;
+  const sm = ACTION_SUMMARY_META_RE.exec(t);
+  if (sm) {
+    return { kind: "summary", verb: "more", detail: t, count: parseInt(sm[1], 10) };
+  }
+  if (EXPAND_HINT_META_RE.test(t)) {
+    return { kind: "summary", verb: "expand", detail: t, count: null };
+  }
+  const stripped = t.replace(/^(?:[●•⏺◆◇⚡▶]\s+|Tool:\s*)/i, "").trim();
+  const counted = /^([A-Za-z][A-Za-z0-9_-]*)\s+(\d+)\s+([A-Za-z][A-Za-z0-9_-]*)(?:\s*\((.+)\)|\s*:\s*(.+)|\s+(.*))?$/.exec(
+    stripped
+  );
+  if (counted) {
+    const verb = counted[1];
+    const count = parseInt(counted[2], 10);
+    const detail = (counted[4] || counted[5] || counted[6] || `${counted[2]} ${counted[3]}`).trim();
+    return { kind: classifyToolKind(verb), verb, detail, count };
+  }
+  const callParen = /^([A-Za-z][A-Za-z0-9_.-]*)\((.*)\)$/.exec(stripped);
+  if (callParen) {
+    const verb = callParen[1];
+    return { kind: classifyToolKind(verb), verb, detail: callParen[2].trim(), count: null };
+  }
+  const verbArg = /^([A-Za-z][A-Za-z0-9_.-]*)(?::\s*|\s+)(.*)$/.exec(stripped);
+  if (verbArg) {
+    const verb = verbArg[1];
+    return { kind: classifyToolKind(verb), verb, detail: verbArg[2].trim(), count: null };
+  }
+  return { kind: classifyToolKind(stripped), verb: stripped, detail: "", count: null };
+}
+
+function parseChecklistMeta(text) {
+  const m = CHECKLIST_ITEM_META_RE.exec(text.trim());
+  if (!m) return null;
+  const treePrefix = m[1] ? m[1].trim() : null;
+  const marker = m[2];
+  const body = m[3].trim();
+  let state = "pending";
+  let ambiguous = false;
+  if (marker === "✓" || marker === "✔" || marker === "☑" || marker === "✅" || marker === "[x]" || marker === "[X]") {
+    state = "done";
+  } else if (marker === "✗" || marker === "✘" || marker === "✕" || marker === "❌") {
+    state = "failed";
+  } else if (marker === "◐" || marker === "◑" || marker === "⏳" || marker === "🔄" || marker === "[~]") {
+    state = "active";
+  } else if (marker === "●" || marker === "◉") {
+    state = "active";
+    ambiguous = !treePrefix;
+  } else if (marker === "○" || marker === "◎") {
+    state = "pending";
+    ambiguous = !treePrefix;
+  } else {
+    state = "pending";
+  }
+  return { state, marker, treePrefix, body, ambiguous, level: 0 };
+}
+
+function parseListItemMeta(text) {
+  const m = LIST_ITEM_META_RE.exec(text.trim());
+  if (!m) return null;
+  const marker = m[1];
+  return {
+    marker,
+    ordered: /^\d/.test(marker),
+    level: 0,
+  };
+}
+
+function parseDividerMeta(text) {
+  const t = text.trim();
+  if (/^(?:---|\+\+\+)\s+(?:[ab]\/|\/dev\/null)/.test(t)) return null;
+  const m = LABELED_DIVIDER_META_RE.exec(t);
+  if (!m) return null;
+  const label = (m[1] || m[2] || "").trim();
+  if (!label || !/[A-Za-z0-9]/.test(label)) return null;
+  return { label };
+}
+
+function parseHudSummary(hudBlocks) {
+  if (!hudBlocks || hudBlocks.length === 0) return null;
+  let composerText = null;
+  const hints = [];
+  const statusLines = [];
+  let activeSteps = null;
+  const HINT_RE = /\b(?:esc to cancel|shift\+tab|ctrl\+[a-z]|tab to|\? for shortcuts|enter to send|alt\+[a-z])\b/i;
+  const STEP_RE = /(\d+)\s*\/\s*(\d+)\s+steps?\b/i;
+
+  for (const b of hudBlocks) {
+    const t = (b.text || "").trim();
+    if (!t) continue;
+    const cm = /^[>❯›](?:\s*(.*))?$/.exec(t);
+    if (cm && composerText === null) {
+      composerText = (cm[1] || "").trim();
+      continue;
+    }
+    const sm = STEP_RE.exec(t);
+    if (sm && activeSteps === null) {
+      activeSteps = {
+        completed: parseInt(sm[1], 10),
+        total: parseInt(sm[2], 10),
+        label: t,
+      };
+      continue;
+    }
+    if (HINT_RE.test(t)) {
+      hints.push(t);
+    } else {
+      statusLines.push(t);
+    }
+  }
+  return { composerText, hints, statusLines, activeSteps };
+}
+
+function enrichStructuredSubtypes(blocks, effectiveIrVersion) {
+  // Pass 1: identify unambiguous checklist items, labeled dividers, action summaries, and tool calls.
+  const isStrongChecklist = new Uint8Array(blocks.length);
+  const candidateChecklist = new Array(blocks.length).fill(null);
+  const EXPLICIT_TOOL_CALL_RE = /^[●•⏺◆◇⚡▶]\s+[A-Za-z][A-Za-z0-9_.-]*(?:\(|\s+\d+\s+[A-Za-z])/;
+
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    if (b.role === "code_diff" || b.role === "table" || b.role === "chrome" || b.role === "blank" || b.role === "hud" || b.role === "user_turn") {
+      continue;
+    }
+    const divMeta = parseDividerMeta(b.text);
+    if (divMeta) {
+      b.divider = divMeta;
+      if (effectiveIrVersion >= 5) {
+        b.baseRole = b.role;
+        b.role = "divider";
+        b.collapse = false;
+      }
+      continue;
+    }
+    const isThoughtHeader = /^\s*[○◦◌]\s+(?:Thought|Thinking|Reasoning)\b/i.test(b.text);
+    if (b.role !== "thought" || !isThoughtHeader) {
+      const cm = parseChecklistMeta(b.text);
+      if (cm) {
+        // Never misclassify an explicit parenthesized/counted tool call (`● Read(...)`, `● Ran 2 commands`) as checklist
+        const looksLikeExplicitTool = cm.ambiguous && EXPLICIT_TOOL_CALL_RE.test(b.text.trim());
+        if (!looksLikeExplicitTool) {
+          candidateChecklist[i] = cm;
+          if (!cm.ambiguous) {
+            isStrongChecklist[i] = 1;
+          }
+        }
+      }
+    }
+  }
+
+  // Pass 2: promote strong checklist items and ambiguous `●`/`○` items connected to a checklist run.
+  const acceptedChecklist = new Uint8Array(blocks.length);
+  for (let i = 0; i < blocks.length; i++) {
+    if (isStrongChecklist[i] === 1) acceptedChecklist[i] = 1;
+  }
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (let i = 0; i < blocks.length; i++) {
+      if (acceptedChecklist[i] === 1 || !candidateChecklist[i]) continue;
+      if (
+        (i > 0 && acceptedChecklist[i - 1] === 1) ||
+        (i + 1 < blocks.length && acceptedChecklist[i + 1] === 1)
+      ) {
+        acceptedChecklist[i] = 1;
+        changed = true;
+      }
+    }
+  }
+  for (let i = 0; i < blocks.length; i++) {
+    if (acceptedChecklist[i] !== 1) continue;
+    const cm = candidateChecklist[i];
+    if (!cm) continue;
+    const b = blocks[i];
+    b.checklistItem = {
+      state: cm.state,
+      marker: cm.marker,
+      treePrefix: cm.treePrefix,
+      level: 0,
+    };
+    if (effectiveIrVersion >= 5) {
+      b.baseRole = b.role;
+      b.role = "checklist_item";
+      b.collapse = false;
+    }
+  }
+
+  // Pass 3: structured tool_call metadata + action summaries (`… 18 more actions`) + list_item metadata.
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    if (b.checklistItem || b.divider) continue;
+    if (b.role === "tool_call") {
+      const tc = parseToolCallMeta(b.text);
+      if (tc) b.toolCall = tc;
+      continue;
+    }
+    if (b.role === "prose" && (ACTION_SUMMARY_META_RE.test(b.text.trim()) || EXPAND_HINT_META_RE.test(b.text.trim()))) {
+      const tc = parseToolCallMeta(b.text);
+      if (tc) {
+        b.toolCall = tc;
+        if (effectiveIrVersion >= 5) {
+          b.baseRole = b.role;
+          b.role = "tool_call";
+        }
+      }
+      continue;
+    }
+    if (b.role === "prose") {
+      const lm = parseListItemMeta(b.text);
+      if (lm) {
+        b.listItem = lm;
+        if (effectiveIrVersion >= 5) {
+          b.baseRole = b.role;
+          b.role = "list_item";
+        }
+      }
+    }
+  }
+
+  // Pass 4: compute nested hierarchy `level` (0, 1, 2...) from `indent` across contiguous list/checklist runs.
+  const indentStack = [];
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    const target = b.checklistItem || b.listItem;
+    if (!target) {
+      indentStack.length = 0;
+      continue;
+    }
+    const ind = typeof b.indent === "number" ? b.indent : 0;
+    while (indentStack.length > 0 && indentStack[indentStack.length - 1] > ind) {
+      indentStack.pop();
+    }
+    if (indentStack.length === 0 || indentStack[indentStack.length - 1] < ind) {
+      indentStack.push(ind);
+    }
+    target.level = indentStack.length - 1;
+  }
+}
+
 /**
- * Decode stitched per-line 6-head predictions into structured lossless TermPrism IR v2 blocks.
+ * Decode stitched per-line 6-head predictions into structured lossless TermPrism IR (v4 / v5 Agent-Native IR).
  * @param {Array} linePreds
- * @param {{ spanMode?: "auto" | "deterministic" | "neural", paneWidth?: number | null }} [opts]
+ * @param {{ spanMode?: "auto" | "deterministic" | "neural", paneWidth?: number | null, irVersion?: "auto" | 4 | 5 }} [opts]
  */
-export function decodeLinePredictionsV2(linePreds, { spanMode = "auto", paneWidth = null } = {}) {
-  const numRoles = ROLES.length;
+export function decodeLinePredictionsV2(
+  linePreds,
+  { spanMode = "auto", paneWidth = null, irVersion = "auto" } = {}
+) {
+  let detectedRoles = ROLES.length;
+  for (let i = 0; i < linePreds.length; i++) {
+    const lp = linePreds[i];
+    if (lp.roleId >= ROLES.length) {
+      detectedRoles = ROLES_V5.length;
+      break;
+    }
+    if (lp.charRoleVecs) {
+      for (let c = 0; c < lp.charRoleVecs.length; c++) {
+        if (lp.charRoleVecs[c] && lp.charRoleVecs[c].length > ROLES.length) {
+          detectedRoles = lp.charRoleVecs[c].length;
+          break;
+        }
+      }
+      if (detectedRoles > ROLES.length) break;
+    }
+  }
+  const numRoles = detectedRoles;
+  const roleNames = numRoles > ROLES.length ? ROLES_V5 : ROLES;
+  const effectiveIrVersion = irVersion === "auto" ? (numRoles >= ROLES_V5.length ? 5 : 4) : irVersion;
 
   const logicalStreams = [];
   let curStream = null;
@@ -1499,10 +1973,34 @@ export function decodeLinePredictionsV2(linePreds, { spanMode = "auto", paneWidt
   const DIFF_HEADER_RE = /^(?:diff --git\s|@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@|(?:---|\+\+\+)\s+(?:[ab]\/|\/dev\/null))/;
   const DIFF_META_RE = /^(?:index\s+[0-9a-f]+\.\.[0-9a-f]+|(?:old|new)\s+mode\s+\d+|similarity index\s+\d+%|rename (?:from|to)\s+|Binary files\s+|\\ No newline at end of file)/;
   const COMPOSER_PROMPT_RE = /^\s*[>❯›](?:\s|$)/;
+  const BARE_EMPTY_PROMPT_RE = /^\s*[>❯›]\s*$/;
   const LIST_ITEM_START_RE = /^\s*(?:[•●▪◦‣⁃]\s+\S|[-*]\s+\S|\d{1,3}[.)]\s+\S)/;
+  const CHECKLIST_LINE_START_RE = /^\s*(?:(?:[└├│╰╭][─━]?\s*)+)?(?:[✓✔☑✅●◉◐◑⏳🔄○◎☐□✗✘✕❌]|\[[ xX~-]\])\s+\S/;
+  const TREE_LINE_START_RE = /^\s*(?:[└├│╰╭][─━]?\s|\|─\s)/;
+  const HUD_HINT_LINE_RE =
+    /^\s*(?:esc\s+to\s+(?:cancel|interrupt|abort)|shift\+tab\b|ctrl\+[a-z]\b|\?\s+for\s+shortcuts|tab\s+to\b|auto\s*[·•|]|bypass\s+permissions|accept\s+edits\b|plan\s+mode\b)/i;
+  const HUD_STATUS_FOOTER_RE =
+    /(?:\besc\s+to\s+(?:cancel|interrupt)\b|\bshift\+tab\b|\?\s+for\s+shortcuts|\bcontext\s+(?:left|used)\b|\brelay\s+v\d+\b|\bagy\s*[·•|]|\bauto\s*[·•|]\s*[A-Za-z]|\b\d+%\s+(?:context|quota|left)\b|\bbypass\s+permissions\b)/i;
+  const STEP_COUNTER_LINE_RE = /^\s*(?:[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◑◒◓•●○]\s+)?\d+\s*\/\s*\d+\s+steps?\b/i;
+  const MD_HEADING_START_RE = /^\s*#{1,6}\s+\S/;
+  const THOUGHT_LINE_START_RE = /^\s*[○◦◌]\s+Thought(?:\s+for\s+\d+(?:\.\d+)?(?:ms|s|m|h)\b|\b)/;
+  const MID_DECIMAL_TAIL_RE = /\d\.$/;
+  const MID_DECIMAL_CONT_PAREN_RE = /^\d+[^\s()]*\)/;
+  const MID_DECIMAL_CONT_UNIT_RE =
+    /^\d+(?:ms|us|ns|s|%|MB|GB|kB|KB|MiB|GiB|CU|it\/s|s\/it|tok\/s|x|×)(?=$|[\s,.;:)\]}])/;
+  const hasUnclosedParen = (str) => {
+    let depth = 0;
+    for (let k = 0; k < str.length; k++) {
+      if (str[k] === "(") depth++;
+      else if (str[k] === ")" && depth > 0) depth--;
+    }
+    return depth > 0;
+  };
 
   const nLines = linePreds.length;
   const inFence = new Uint8Array(nLines);
+  const fenceStartLines = new Uint8Array(nLines);
+  const fenceEndLines = new Uint8Array(nLines);
   let openFenceChar = null;
   let openFenceLen = 0;
   for (let i = 0; i < nLines; i++) {
@@ -1513,8 +2011,10 @@ export function decodeLinePredictionsV2(linePreds, { spanMode = "auto", paneWidt
         openFenceChar = tok[0];
         openFenceLen = tok.length;
         inFence[i] = 1;
+        fenceStartLines[i] = 1;
       } else if (tok[0] === openFenceChar && tok.length >= openFenceLen && linePreds[i].plain.trim() === tok) {
         inFence[i] = 1;
+        fenceEndLines[i] = 1;
         openFenceChar = null;
         openFenceLen = 0;
       } else {
@@ -1577,8 +2077,7 @@ export function decodeLinePredictionsV2(linePreds, { spanMode = "auto", paneWidt
     return info.len >= 24;
   };
 
-  // Precompute trailing non-blank counts so paired composer-frame forcing stays
-  // strictly scoped to the bottom composer zone (0-6 footer/status lines below bottom rail).
+  // Precompute trailing non-blank counts so composer/HUD invariants stay scoped to bottom chrome zone.
   const trailingNonBlankAfter = new Int32Array(nLines);
   let nbAfter = 0;
   for (let i = nLines - 1; i >= 0; i--) {
@@ -1586,14 +2085,38 @@ export function decodeLinePredictionsV2(linePreds, { spanMode = "auto", paneWidt
     if (linePreds[i].plain.trim().length > 0) nbAfter++;
   }
   const isInComposerZone = (bottomIdx) => trailingNonBlankAfter[bottomIdx] <= 6;
+  const isInBottomHudZone = (idx) => trailingNonBlankAfter[idx] <= 8;
 
-  // Pre-join structural guard: detect paired near-pane-width TUI composer rails in the composer
-  // zone (e.g. agy / Claude Code / Codex `───...` bracketing `>`/`❯`) and standalone wide Unicode
-  // dividers outside fenced code, tables, and diffs.
+  // Helper to inspect line background fill and tint kind (neutral dark/slate vs chromatic diff/badge).
+  const getLineBgInfo = (lp) => {
+    const bg = lp.charBgFlags;
+    const bk = lp.charBgKinds;
+    if (!bg || bg.length === 0) return { hasBg: false, bgKind: "none" };
+    let nonSpace = 0;
+    let nonSpaceBg = 0;
+    let neutralBg = 0;
+    let chromaticBg = 0;
+    for (let c = 0; c < lp.plainChars.length && c < bg.length; c++) {
+      if (lp.plainChars[c] !== " " && lp.plainChars[c] !== "\t") {
+        nonSpace++;
+        if (bg[c]) {
+          nonSpaceBg++;
+          const kind = bk && c < bk.length ? bk[c] : 1;
+          if (kind === -1) chromaticBg++;
+          else neutralBg++;
+        }
+      }
+    }
+    if (nonSpace === 0 || nonSpaceBg * 2 < nonSpace) return { hasBg: false, bgKind: "none" };
+    return { hasBg: true, bgKind: chromaticBg > neutralBg ? "chromatic" : "neutral" };
+  };
+
+  // Pre-join structural guards.
   const forcedRole = new Array(nLines).fill(null);
   const forceBreakBefore = new Uint8Array(nLines);
   const forceBreakAfter = new Uint8Array(nLines);
 
+  // 1. Paired near-pane-width TUI composer rails in the bottom composer zone.
   for (let i = 0; i < nLines; i++) {
     if (inFence[i] || inDiff[i] || isTableNeighbor(i)) continue;
     const rTop = getRuleInfo(linePreds[i].plain);
@@ -1635,9 +2158,10 @@ export function decodeLinePredictionsV2(linePreds, { spanMode = "auto", paneWidt
           forceBreakAfter[i] = 1;
           forceBreakBefore[j] = 1;
           forceBreakAfter[j] = 1;
+          const composerTargetRole = effectiveIrVersion >= 5 ? "hud" : "prompt";
           for (let idx = 0; idx < innerNonBlank.length; idx++) {
             const k = innerNonBlank[idx];
-            forcedRole[k] = "prompt";
+            forcedRole[k] = composerTargetRole;
             if (idx === 0 || COMPOSER_PROMPT_RE.test(linePreds[k].plain)) {
               forceBreakBefore[k] = 1;
             }
@@ -1653,7 +2177,7 @@ export function decodeLinePredictionsV2(linePreds, { spanMode = "auto", paneWidt
     }
   }
 
-  // Standalone wide Unicode horizontal dividers (outside fenced code, tables & diffs)
+  // 2. Standalone wide Unicode horizontal dividers (bare chrome rails) and labeled dividers.
   for (let i = 0; i < nLines; i++) {
     if (forcedRole[i] || inFence[i] || inDiff[i] || isTableNeighbor(i)) continue;
     const r = getRuleInfo(linePreds[i].plain);
@@ -1661,12 +2185,21 @@ export function decodeLinePredictionsV2(linePreds, { spanMode = "auto", paneWidt
       forcedRole[i] = "chrome";
       forceBreakBefore[i] = 1;
       forceBreakAfter[i] = 1;
+    } else if (parseDividerMeta(linePreds[i].plain)) {
+      forceBreakBefore[i] = 1;
+      forceBreakAfter[i] = 1;
     }
   }
 
-  // Fenced-code & unified-diff preservation invariant: never allow chrome/STRIP_CHROME inside a code fence or diff hunk.
+  // 3. Fenced-code & unified-diff preservation invariant:
+  // Inside markdown code fences, always keep lines as `code_diff` so embedded examples of
+  // `○ Thought`, `> prompt`, or `✓ checklist` never leak out as fake blocks/widgets!
   for (let i = 0; i < nLines; i++) {
-    if ((inFence[i] || inDiff[i]) && !forcedRole[i]) {
+    if (inFence[i] && !forcedRole[i]) {
+      forcedRole[i] = "code_diff";
+      if (fenceStartLines[i]) forceBreakBefore[i] = 1;
+      if (fenceEndLines[i]) forceBreakAfter[i] = 1;
+    } else if (inDiff[i] && !forcedRole[i]) {
       const lp = linePreds[i];
       if (lp.role === "chrome" || lp.charAct.some((a) => a === ACT_STRIP_CHROME)) {
         forcedRole[i] = "code_diff";
@@ -1674,12 +2207,159 @@ export function decodeLinePredictionsV2(linePreds, { spanMode = "auto", paneWidt
     }
   }
 
+  // 4. Bottom-zone live HUD guard (v5 Agent-Native IR): empty composer `>`, keybinding hints
+  // (`esc to cancel`, `shift+tab`), and live status footers (`auto · Gemini ...`) stay cleanly in `hud`.
+  if (effectiveIrVersion >= 5) {
+    for (let i = 0; i < nLines; i++) {
+      if (forcedRole[i] || inFence[i] || inDiff[i] || isTableLine(i)) continue;
+      if (!isInBottomHudZone(i)) continue;
+      const p = linePreds[i].plain;
+      const bgInfo = getLineBgInfo(linePreds[i]);
+      if (BARE_EMPTY_PROMPT_RE.test(p)) {
+        forcedRole[i] = "hud";
+        forceBreakBefore[i] = 1;
+        forceBreakAfter[i] = 1;
+      } else if (
+        (HUD_HINT_LINE_RE.test(p) || HUD_STATUS_FOOTER_RE.test(p)) &&
+        !(bgInfo.hasBg && bgInfo.bgKind === "neutral" && COMPOSER_PROMPT_RE.test(p))
+      ) {
+        forcedRole[i] = "hud";
+        forceBreakBefore[i] = 1;
+        forceBreakAfter[i] = 1;
+      } else if (STEP_COUNTER_LINE_RE.test(p)) {
+        // Live bottom step counter (e.g. `2/5 steps` or `⠋ 3/5 steps`) in the bottom HUD zone
+        forcedRole[i] = "hud";
+        forceBreakBefore[i] = 1;
+        forceBreakAfter[i] = 1;
+      }
+    }
+  }
+
+  // 5. Tinted historical user-turn invariant: modern agent CLIs (agy, Claude Code, Codex) render
+  // mid-scrollback user prompts (`> ...`, ` > f`, `❯ ...`) as neutral/slate ANSI background-tinted bars,
+  // whereas Markdown blockquotes (`> note`) have no background fill and git diffs have chromatic red/green bg.
+  const TINTED_PROMPT_START_RE = /^\s{0,2}[>❯›](?:\s|$)/;
+  const userTurnRole = effectiveIrVersion >= 5 ? "user_turn" : "prompt";
+  for (let i = 0; i < nLines; i++) {
+    if (forcedRole[i] || inFence[i] || inDiff[i] || isTableLine(i)) continue;
+    const lp = linePreds[i];
+    const bgInfo = getLineBgInfo(lp);
+    if (!TINTED_PROMPT_START_RE.test(lp.plain) || !bgInfo.hasBg || bgInfo.bgKind !== "neutral") continue;
+    if (effectiveIrVersion >= 5 && isInBottomHudZone(i) && BARE_EMPTY_PROMPT_RE.test(lp.plain)) {
+      forcedRole[i] = "hud";
+      forceBreakBefore[i] = 1;
+      forceBreakAfter[i] = 1;
+      continue;
+    }
+    forcedRole[i] = userTurnRole;
+    forceBreakBefore[i] = 1;
+    let lastK = i;
+    for (let k = i + 1; k < nLines; k++) {
+      if (forcedRole[k] || inFence[k] || inDiff[k] || isTableLine(k)) break;
+      const kp = linePreds[k];
+      const kBg = getLineBgInfo(kp);
+      if (kp.plain.trim().length === 0 || !kBg.hasBg || kBg.bgKind !== "neutral") break;
+      if (TINTED_PROMPT_START_RE.test(kp.plain)) break;
+      forcedRole[k] = userTurnRole;
+      lastK = k;
+    }
+    forceBreakAfter[lastK] = 1;
+    i = lastK;
+  }
+
+  // Width-aware conservative unwrapping calibration ("never worse than raw"):
+  // Compute effective wrap width floor when paneWidth >= 32 (capped at 84 cols for wide panes
+  // where agent CLIs wrap prose inside an 80-col inner reading column).
+  const widthGateFloor =
+    paneWidth && paneWidth >= 32 ? Math.max(24, Math.floor(Math.min(paneWidth, 84) * 0.72) - 4) : 0;
+
+  const isHardNonJoinStart = (plain) => {
+    const t = plain.trim();
+    if (!t) return true;
+    return (
+      CHECKLIST_LINE_START_RE.test(plain) ||
+      TREE_LINE_START_RE.test(plain) ||
+      ACTION_SUMMARY_META_RE.test(t) ||
+      EXPAND_HINT_META_RE.test(t) ||
+      STEP_COUNTER_LINE_RE.test(plain) ||
+      HUD_HINT_LINE_RE.test(plain) ||
+      COMPOSER_PROMPT_RE.test(plain) ||
+      THOUGHT_LINE_START_RE.test(plain) ||
+      MD_HEADING_START_RE.test(plain) ||
+      Boolean(parseDividerMeta(t)) ||
+      (TOOL_VERB_HEAD_RE.test(t) && /^[●•⏺◆◇⚡▶]/.test(t))
+    );
+  };
+
+  const CLOSED_TOOL_CALL_RE = /^[●•⏺◆◇⚡▶]\s+[A-Za-z][A-Za-z0-9_.-]*\([^)]*\)\s*$/;
+  const isSingleLineAnchor = (plain) => {
+    const t = plain.trim();
+    if (!t) return true;
+    return (
+      BARE_EMPTY_PROMPT_RE.test(plain) ||
+      HUD_HINT_LINE_RE.test(plain) ||
+      ACTION_SUMMARY_META_RE.test(t) ||
+      EXPAND_HINT_META_RE.test(t) ||
+      STEP_COUNTER_LINE_RE.test(plain) ||
+      CLOSED_TOOL_CALL_RE.test(t) ||
+      Boolean(parseDividerMeta(t))
+    );
+  };
+
   for (let i = 0; i < nLines; i++) {
     const lp = linePreds[i];
     const prevLp = i > 0 ? linePreds[i - 1] : null;
     let prevJoin = prevLp ? prevLp.nlOp : "KEEP_NL";
-    // Never unwrap/join across table border lines, closed box-drawing table rows,
-    // forced composer/divider boundaries, forced role transitions, or sibling list starts.
+    let trimMidTokenIndent = false;
+
+    // Never unwrap inside code fences
+    if (inFence[i] || (i > 0 && inFence[i - 1])) {
+      prevJoin = "KEEP_NL";
+    }
+
+    // Structural mid-decimal wrap invariant: never split a decimal wrapped across lines
+    // inside an unclosed parenthesis (`Morph (0.\n  66s)`) or directly into a numeric unit (`0.\n  66s`).
+    if (
+      prevLp &&
+      !inFence[i] &&
+      !inFence[i - 1] &&
+      !inDiff[i] &&
+      !inDiff[i - 1] &&
+      forceBreakBefore[i] !== 1 &&
+      forceBreakAfter[i - 1] !== 1 &&
+      forcedRole[i] === forcedRole[i - 1] &&
+      prevLp.role !== "table" &&
+      lp.role !== "table" &&
+      prevLp.role !== "chrome" &&
+      lp.role !== "chrome" &&
+      prevLp.role !== "prompt" &&
+      lp.role !== "prompt" &&
+      prevLp.role !== "hud" &&
+      lp.role !== "hud" &&
+      prevLp.role !== "blank" &&
+      lp.role !== "blank" &&
+      lp.role !== "code_diff" &&
+      !TABLE_BORDER_LINE_RE.test(prevLp.plain) &&
+      !TABLE_BORDER_LINE_RE.test(lp.plain) &&
+      !TABLE_BOX_ROW_RE.test(prevLp.plain) &&
+      !LIST_ITEM_START_RE.test(lp.plain) &&
+      !CHECKLIST_LINE_START_RE.test(lp.plain) &&
+      MID_DECIMAL_TAIL_RE.test(prevLp.plain)
+    ) {
+      const nextTrimStart = lp.plain.trimStart();
+      const streamHasOpenParen = curStream
+        ? hasUnclosedParen(curStream.chars.join(""))
+        : hasUnclosedParen(prevLp.plain);
+      const isMidDecimalParen = streamHasOpenParen && MID_DECIMAL_CONT_PAREN_RE.test(nextTrimStart);
+      const isMidDecimalUnit = MID_DECIMAL_CONT_UNIT_RE.test(nextTrimStart);
+      if (isMidDecimalParen || isMidDecimalUnit) {
+        prevJoin = "JOIN_EMPTY";
+        trimMidTokenIndent = true;
+      }
+    }
+
+    // Never unwrap/join across table borders, forced boundaries, checklist/tree/HUD/divider anchors,
+    // sibling list starts, or short non-wrapping lines when paneWidth is known.
     if (prevLp && (prevJoin === "JOIN_SPACE" || prevJoin === "JOIN_EMPTY")) {
       const hitTable =
         TABLE_BORDER_LINE_RE.test(lp.plain) ||
@@ -1690,7 +2370,9 @@ export function decodeLinePredictionsV2(linePreds, { spanMode = "auto", paneWidt
         forceBreakBefore[i] === 1 ||
         forceBreakAfter[i - 1] === 1 ||
         forcedRole[i] !== forcedRole[i - 1];
-      const hitSiblingListStart =
+      const hitRoleBoundary =
+        (prevLp.role === "hud" || lp.role === "hud") && forcedRole[i] !== "hud";
+      const hitSiblingListOrWidget =
         !inFence[i] &&
         !inFence[i - 1] &&
         !inDiff[i] &&
@@ -1699,9 +2381,71 @@ export function decodeLinePredictionsV2(linePreds, { spanMode = "auto", paneWidt
         lp.role !== "code_diff" &&
         prevLp.role !== "table" &&
         lp.role !== "table" &&
-        LIST_ITEM_START_RE.test(lp.plain) &&
-        !/^(?:---|\+\+\+|@@)/.test(lp.plain.trim());
-      if (hitTable || hitForcedBoundary || hitSiblingListStart) {
+        ((LIST_ITEM_START_RE.test(lp.plain) && !/^(?:---|\+\+\+|@@)/.test(lp.plain.trim())) ||
+          isHardNonJoinStart(lp.plain) ||
+          isSingleLineAnchor(prevLp.plain));
+
+      // PTY hard-wrap invariant: when paneWidth is known and a prose line stops 4+ columns
+      // short of the right margin ending on a normal letter (followed by a lowercase word),
+      // the PTY could not have mid-word hard-split there — it was a word-wrap space.
+      if (
+        prevJoin === "JOIN_EMPTY" &&
+        !trimMidTokenIndent &&
+        paneWidth &&
+        paneWidth >= 40 &&
+        !inFence[i] &&
+        !inDiff[i] &&
+        prevLp.role === "prose" &&
+        lp.role === "prose"
+      ) {
+        const prevRight = prevLp.plain.trimEnd();
+        const prevCols = Array.from(prevRight).length;
+        const nextLeft = lp.plain.trimStart();
+        if (prevCols <= paneWidth - 4 && /[A-Za-z]$/.test(prevRight) && /^[a-z]/.test(nextLeft)) {
+          prevJoin = "JOIN_SPACE";
+        }
+      }
+
+      let hitWidthGate = false;
+      if (
+        (prevJoin === "JOIN_SPACE" || (prevJoin === "JOIN_EMPTY" && !trimMidTokenIndent)) &&
+        widthGateFloor > 0 &&
+        !inFence[i] &&
+        !inDiff[i] &&
+        prevLp.role !== "table" &&
+        lp.role !== "table" &&
+        prevLp.role !== "code_diff" &&
+        lp.role !== "code_diff"
+      ) {
+        const prevTrimRight = prevLp.plain.trimEnd();
+        const prevLen = Array.from(prevTrimRight).length;
+        const nextTrim = lp.plain.trimStart();
+        const nextIndent = lp.plain.length - nextTrim.length;
+        const nextWordLen = Array.from((nextTrim.match(/^\S+/) || [""])[0]).length;
+        const combinedLen = prevJoin === "JOIN_SPACE" ? prevLen + 1 + nextWordLen : prevLen + nextWordLen;
+        if (combinedLen < widthGateFloor) {
+          const isMidClauseHangingWrap =
+            prevJoin === "JOIN_SPACE" &&
+            nextIndent >= 2 &&
+            /^[a-z]/.test(nextTrim) &&
+            !/[.!?:;]$/.test(prevTrimRight) &&
+            prevLen >= 12;
+          const isWidePane80ColProseWrap =
+            prevJoin === "JOIN_SPACE" &&
+            paneWidth > 88 &&
+            prevLp.role === "prose" &&
+            lp.role === "prose" &&
+            prevLen >= 60 &&
+            combinedLen >= 72 &&
+            !/[.!?:;]$/.test(prevTrimRight) &&
+            /^[a-z]/.test(nextTrim);
+          if (!isMidClauseHangingWrap && !isWidePane80ColProseWrap) {
+            hitWidthGate = true;
+          }
+        }
+      }
+
+      if (hitTable || hitForcedBoundary || hitRoleBoundary || hitSiblingListOrWidget || hitWidthGate) {
         prevJoin = "KEEP_NL";
       }
     }
@@ -1719,6 +2463,9 @@ export function decodeLinePredictionsV2(linePreds, { spanMode = "auto", paneWidt
         acts: [],
         bios: [],
         styleCodes: [],
+        bgFlags: [],
+        bgKinds: [],
+        dimGrayFlags: [],
         roleVecs: [],
         cols: [],
         coals: [],
@@ -1729,8 +2476,24 @@ export function decodeLinePredictionsV2(linePreds, { spanMode = "auto", paneWidt
         forcedRole: forcedRole[i],
       };
     } else if (prevJoin === "JOIN_SPACE") {
-      const lastCh = curStream.chars.length > 0 ? curStream.chars[curStream.chars.length - 1] : " ";
-      if (lastCh !== " ") {
+      // Collapse trailing right-padding spaces (e.g. full-width bg-tinted prompt bars) to a single join space.
+      const prevBg = curStream.bgFlags.length > 0 ? curStream.bgFlags[curStream.bgFlags.length - 1] : 0;
+      const prevBk = curStream.bgKinds.length > 0 ? curStream.bgKinds[curStream.bgKinds.length - 1] : 0;
+      const prevDg = curStream.dimGrayFlags.length > 0 ? curStream.dimGrayFlags[curStream.dimGrayFlags.length - 1] : 0;
+      while (curStream.chars.length > 0 && curStream.chars[curStream.chars.length - 1] === " ") {
+        curStream.chars.pop();
+        curStream.acts.pop();
+        curStream.bios.pop();
+        curStream.styleCodes.pop();
+        curStream.bgFlags.pop();
+        curStream.bgKinds.pop();
+        curStream.dimGrayFlags.pop();
+        curStream.roleVecs.pop();
+        curStream.cols.pop();
+        curStream.coals.pop();
+        curStream.charLineIdx.pop();
+      }
+      if (curStream.chars.length > 0) {
         const prevSc = curStream.styleCodes.length > 0 ? curStream.styleCodes[curStream.styleCodes.length - 1] : 0;
         let nextFirstIdx = 0;
         while (nextFirstIdx < lp.plainChars.length && lp.plainChars[nextFirstIdx] === " ") nextFirstIdx++;
@@ -1740,6 +2503,9 @@ export function decodeLinePredictionsV2(linePreds, { spanMode = "auto", paneWidt
         curStream.acts.push(ACT_KEEP);
         curStream.bios.push(0);
         curStream.styleCodes.push(prevSc === nextSc ? prevSc : 0);
+        curStream.bgFlags.push(prevBg);
+        curStream.bgKinds.push(prevBk);
+        curStream.dimGrayFlags.push(prevDg);
         curStream.roleVecs.push(null);
         curStream.cols.push(lp.collapseScore);
         curStream.coals.push(lp.coalesceScore);
@@ -1748,7 +2514,7 @@ export function decodeLinePredictionsV2(linePreds, { spanMode = "auto", paneWidt
     }
 
     const startTrim =
-      isCont && prevJoin === "JOIN_SPACE"
+      isCont && (prevJoin === "JOIN_SPACE" || trimMidTokenIndent)
         ? (() => {
             let k = 0;
             while (k < lp.plainChars.length && lp.plainChars[k] === " ") k++;
@@ -1762,12 +2528,20 @@ export function decodeLinePredictionsV2(linePreds, { spanMode = "auto", paneWidt
       const act =
         lineForced === "chrome"
           ? ACT_STRIP_CHROME
-          : lineForced === "prompt" || lineForced === "code_diff"
-          ? ACT_KEEP
-          : lp.charAct[c];
+          : lineForced === "prompt" ||
+              lineForced === "user_turn" ||
+              lineForced === "hud" ||
+              lineForced === "code_diff"
+            ? ACT_KEEP
+            : lp.charAct[c];
       curStream.acts.push(act);
       curStream.bios.push(lp.charBio[c]);
       curStream.styleCodes.push(lp.charStyleCodes && c < lp.charStyleCodes.length ? lp.charStyleCodes[c] || 0 : 0);
+      curStream.bgFlags.push(lp.charBgFlags && c < lp.charBgFlags.length ? lp.charBgFlags[c] || 0 : 0);
+      curStream.bgKinds.push(lp.charBgKinds && c < lp.charBgKinds.length ? lp.charBgKinds[c] || 0 : 0);
+      curStream.dimGrayFlags.push(
+        lp.charDimGrayFlags && c < lp.charDimGrayFlags.length ? lp.charDimGrayFlags[c] || 0 : 0
+      );
       curStream.roleVecs.push(lp.charRoleVecs[c]);
       curStream.cols.push(lp.charCol[c]);
       curStream.coals.push(lp.charCoal[c]);
@@ -1795,13 +2569,23 @@ export function decodeLinePredictionsV2(linePreds, { spanMode = "auto", paneWidt
 
   const rawBlocks = [];
   for (const st of logicalStreams) {
+    const streamText = st.chars.join("");
+    const isSpaceAlignedTableRow =
+      st.sourceLines.length === 1 &&
+      !/[█▏▎▍▌▋▊▉]|%\||it\/s\]|\[[=>-]{3,}/.test(streamText) &&
+      /^\s*\S+(?:\s{2,}\S+){2,}\s*$/.test(streamText);
     const segments = [];
     let segStart = 0;
     let hasKeptInSeg = false;
 
     for (let c = 0; c < st.chars.length; c++) {
       const a = st.acts[c];
-      if (a === ACT_SPLIT_BEFORE && hasKeptInSeg) {
+      const ignoreTableColSplit =
+        isSpaceAlignedTableRow &&
+        st.chars[c] === " " &&
+        c + 1 < st.chars.length &&
+        st.chars[c + 1] === " ";
+      if (a === ACT_SPLIT_BEFORE && hasKeptInSeg && !ignoreTableColSplit) {
         segments.push([segStart, c]);
         segStart = c;
         hasKeptInSeg = false;
@@ -1855,7 +2639,8 @@ export function decodeLinePredictionsV2(linePreds, { spanMode = "auto", paneWidt
       for (const c of keptIdx) {
         const rv = st.roleVecs[c];
         if (rv) {
-          for (let r = 0; r < numRoles; r++) roleSum[r] += rv[r];
+          const rLim = Math.min(numRoles, rv.length);
+          for (let r = 0; r < rLim; r++) roleSum[r] += rv[r];
         }
         colSum += st.cols[c];
         coalSum += st.coals[c];
@@ -1870,15 +2655,25 @@ export function decodeLinePredictionsV2(linePreds, { spanMode = "auto", paneWidt
         }
       }
       const roleId = argmaxSlice(roleSum, 0, numRoles);
-      let role = st.forcedRole || ROLES[roleId];
-      const collapse = colSum / Math.max(1, cnt) > 0.0;
+      let role = st.forcedRole || roleNames[roleId];
+      let collapse = colSum / Math.max(1, cnt) > 0.0;
       const coalesce = coalSum / Math.max(1, cnt) > 0.0;
 
       const segChars = keptIdx.map((c) => st.chars[c]);
       const segActs = keptIdx.map((c) => st.acts[c]);
       const segBios = keptIdx.map((c) => st.bios[c]);
       const segStyleCodes = keptIdx.map((c) => st.styleCodes[c] || 0);
+      const segBgFlags = keptIdx.map((c) => st.bgFlags[c] || 0);
+      const segBgKinds = keptIdx.map((c) => st.bgKinds[c] || 0);
+      const segDimGray = keptIdx.map((c) => st.dimGrayFlags[c] || 0);
       const segRaw = segChars.join("");
+      if (effectiveIrVersion < 5) {
+        if (role === "user_turn") {
+          role = "prompt";
+        } else if (role === "hud") {
+          role = COMPOSER_PROMPT_RE.test(segRaw) ? "prompt" : "chrome";
+        }
+      }
 
       let tsBuf = null;
       let srcBuf = null;
@@ -1887,7 +2682,7 @@ export function decodeLinePredictionsV2(linePreds, { spanMode = "auto", paneWidt
         /^(\^C\s*)?(\[\s*(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?|[\d:.]+s?)\s*\])?\s*(\[[A-Za-z0-9_.:-]+\]|@[a-z][a-z0-9_-]*:)?\s*/;
       const hasLift = segActs.some((a) => a === ACT_LIFT_TS || a === ACT_LIFT_SRC);
       const hasIsoTs = /^\[\s*\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}/.test(segRaw);
-      if ((hasLift || hasIsoTs) && role !== "chrome" && role !== "blank") {
+      if ((hasLift || hasIsoTs) && role !== "chrome" && role !== "blank" && role !== "hud" && role !== "user_turn") {
         const pm = prefixRe.exec(segRaw);
         if (pm && (pm[2] || pm[3])) {
           if (pm[2]) tsBuf = pm[2].trim();
@@ -1898,12 +2693,17 @@ export function decodeLinePredictionsV2(linePreds, { spanMode = "auto", paneWidt
 
       const BOX_GLYPH_RE = /[╭╮╰╯│─┌┐└┘├┤┬┴┼═║╔╗╚╝╠╣╦╩╬┃━]/;
       const TABLE_GRID_RE = /[┌┐└┘├┤┬┴┼═║╔╗╚╝╠╣╦╩╬]/;
-      const preserveTableGrid = st.forcedRole !== "chrome" && (role === "table" || TABLE_GRID_RE.test(segRaw));
+      const isLabeledDivider = Boolean(parseDividerMeta(segRaw));
+      const preserveTableGrid =
+        st.forcedRole !== "chrome" && (role === "table" || TABLE_GRID_RE.test(segRaw) || isLabeledDivider);
       const hasAlnum = /[A-Za-z0-9]/.test(segRaw);
 
       const bodyChars = [];
       const bodyBios = [];
       const bodyStyleCodes = [];
+      const bodyBgFlags = [];
+      const bodyBgKinds = [];
+      const bodyDimGray = [];
       for (let k = bodyStart; k < segChars.length; k++) {
         if (segActs[k] === ACT_STRIP_CHROME && !preserveTableGrid) {
           if (BOX_GLYPH_RE.test(segChars[k]) || !hasAlnum) {
@@ -1913,15 +2713,24 @@ export function decodeLinePredictionsV2(linePreds, { spanMode = "auto", paneWidt
         bodyChars.push(segChars[k]);
         bodyBios.push(segBios[k]);
         bodyStyleCodes.push(segStyleCodes[k]);
+        bodyBgFlags.push(segBgFlags[k]);
+        bodyBgKinds.push(segBgKinds[k]);
+        bodyDimGray.push(segDimGray[k]);
       }
 
       let cleanText = bodyChars.join("");
       let cleanBios = bodyBios;
       let cleanStyleCodes = bodyStyleCodes;
+      let cleanBgFlags = bodyBgFlags;
+      let cleanBgKinds = bodyBgKinds;
+      let cleanDimGray = bodyDimGray;
       if (role !== "chrome" && role !== "blank" && cleanText.trim().length === 0 && segRaw.trim().length > 0) {
         cleanText = segRaw;
         cleanBios = segBios;
         cleanStyleCodes = segStyleCodes;
+        cleanBgFlags = segBgFlags;
+        cleanBgKinds = segBgKinds;
+        cleanDimGray = segDimGray;
       }
 
       // Keep compiler diagnostic gutter caret/pointer lines (e.g. rustc `   |   ^^^^^ ...`)
@@ -1931,17 +2740,68 @@ export function decodeLinePredictionsV2(linePreds, { spanMode = "auto", paneWidt
         role = "code_diff";
       }
 
+      // Preserve collapsed reasoning headers (`○ Thought for 22.9s (...)`) when narrow-pane wrapping
+      // causes prose-like continuation lines to outvote the opening `thought` line in char-averaged logits.
+      const streamInCodeOrDiff = st.sourceLines.some((li) => inFence[li] || inDiff[li]);
+      if (
+        !st.forcedRole &&
+        !streamInCodeOrDiff &&
+        role !== "code_diff" &&
+        role !== "table" &&
+        role !== "chrome" &&
+        role !== "hud" &&
+        role !== "user_turn" &&
+        THOUGHT_LINE_START_RE.test(cleanText)
+      ) {
+        role = "thought";
+        collapse = true;
+      }
+
       const trimmed = role === "code_diff" ? cleanText.trimEnd() : cleanText.trim();
       if (role === "chrome" && !hasAlnum && !preserveTableGrid) continue;
       if (!trimmed.trim() && (role === "chrome" || role === "blank")) continue;
 
-      const leadTrim =
-        role === "code_diff"
-          ? 0
-          : Array.from(cleanText.slice(0, cleanText.length - cleanText.trimStart().length)).length;
+      const rawLeadSpaces = Array.from(
+        cleanText.slice(0, cleanText.length - cleanText.trimStart().length)
+      ).length;
+      const leadTrim = role === "code_diff" ? 0 : rawLeadSpaces;
+      const segLeadSpaces = Array.from(
+        segRaw.slice(0, segRaw.length - segRaw.trimStart().length)
+      ).length;
+      const blockIndent = bodyStart === 0 ? rawLeadSpaces : segLeadSpaces;
       const trimmedChars = Array.from(trimmed);
       const trimmedBios = cleanBios.slice(leadTrim, leadTrim + trimmedChars.length);
       const trimmedStyleCodes = cleanStyleCodes.slice(leadTrim, leadTrim + trimmedChars.length);
+      const trimmedBgFlags = cleanBgFlags.slice(leadTrim, leadTrim + trimmedChars.length);
+      const trimmedBgKinds = cleanBgKinds.slice(leadTrim, leadTrim + trimmedChars.length);
+      const trimmedDimGray = cleanDimGray.slice(leadTrim, leadTrim + trimmedChars.length);
+
+      // Compute lossless visual metadata (`hasBg`, `bgKind`, `isDim`) over non-whitespace chars
+      let visNonSpace = 0;
+      let visBg = 0;
+      let visBgNeutral = 0;
+      let visBgChromatic = 0;
+      let visDim = 0;
+      for (let k = 0; k < trimmedChars.length; k++) {
+        if (trimmedChars[k] === " " || trimmedChars[k] === "\t") continue;
+        visNonSpace++;
+        if (trimmedBgFlags[k]) {
+          visBg++;
+          if (trimmedBgKinds[k] === -1) visBgChromatic++;
+          else visBgNeutral++;
+        }
+        if (trimmedDimGray[k] || (trimmedStyleCodes[k] & 16)) {
+          visDim++;
+        }
+      }
+      const blockHasBg = visNonSpace > 0 && visBg * 2 >= visNonSpace;
+      const blockBgKind = !blockHasBg
+        ? "none"
+        : visBgChromatic > visBgNeutral
+          ? "chromatic"
+          : "neutral";
+      const blockIsDim = visNonSpace > 0 && visDim * 2 >= visNonSpace;
+
       const ansiStyles = encodeAnsiStyleRuns(trimmedStyleCodes);
       const spans = useDeterministicSpans
         ? extractSpansDeterministic(trimmed)
@@ -1959,24 +2819,12 @@ export function decodeLinePredictionsV2(linePreds, { spanMode = "auto", paneWidt
       }
 
       const segLines = segLineSet.size > 0 ? Array.from(segLineSet).sort((a, b) => a - b) : [...st.sourceLines];
-      let blockIndent = leadTrim;
-      if (role !== "code_diff" && blockIndent === 0 && bodyStart === 0 && segLines.length > 0) {
-        const firstRaw = linePreds[segLines[0]]?.plain;
-        if (typeof firstRaw === "string") {
-          const rawTrimmed = firstRaw.trimStart();
-          const rawLead = Array.from(firstRaw.slice(0, firstRaw.length - rawTrimmed.length)).length;
-          if (
-            rawLead > 0 &&
-            rawTrimmed.length > 0 &&
-            trimmed.startsWith(rawTrimmed.slice(0, Math.min(12, rawTrimmed.length)))
-          ) {
-            blockIndent = rawLead;
-          }
-        }
-      }
       rawBlocks.push({
         role,
         indent: blockIndent,
+        hasBg: blockHasBg,
+        bgKind: blockBgKind,
+        isDim: blockIsDim,
         collapse,
         coalesce,
         timestamp: tsBuf,
@@ -2003,8 +2851,20 @@ export function decodeLinePredictionsV2(linePreds, { spanMode = "auto", paneWidt
       b.table = parseTableMeta(b.text);
     }
   }
+  enrichStructuredSubtypes(structuredBlocks, effectiveIrVersion);
   const displayBlocks = coalesceBlocks(structuredBlocks);
-  return { linePreds, rawBlocks: structuredBlocks, blocks: displayBlocks };
+  const transcriptBlocks = displayBlocks.filter((b) => b.role !== "hud");
+  const hudBlocks = displayBlocks.filter((b) => b.role === "hud");
+  const hud = parseHudSummary(hudBlocks);
+  return {
+    irVersion: effectiveIrVersion,
+    linePreds,
+    rawBlocks: structuredBlocks,
+    blocks: displayBlocks,
+    transcriptBlocks,
+    hudBlocks,
+    hud,
+  };
 }
 
 export function formatIRLanguage(blocks) {
@@ -2063,7 +2923,10 @@ function buildPacketWindows(packets, { windowTokens = 512, strideTokens = 384, s
 function extractWindowPacketSlices(packets, wStart, wEnd, inferRes) {
   const { outputs, tokenIds, tokLocalPkt, tokCharSpan, T } = inferRes;
   const numNl = NL_OPS.length;
-  const numRoles = ROLES.length;
+  const numRoles =
+    outputs.role_logits && Array.isArray(outputs.role_logits.dims) && outputs.role_logits.dims.length >= 3
+      ? outputs.role_logits.dims[2]
+      : ROLES.length;
   const numActs = ACTIONS.length;
   const numBio = BIO_TAGS.length;
 
@@ -2137,7 +3000,17 @@ function extractWindowPacketSlices(packets, wStart, wEnd, inferRes) {
 }
 
 function stitchPacketSlicesToLinePreds(packets, windows, windowSlicesList) {
-  const numRoles = ROLES.length;
+  let numRoles = ROLES.length;
+  for (let wi = 0; wi < windowSlicesList.length; wi++) {
+    for (const sl of windowSlicesList[wi].values()) {
+      if (sl && sl.roleSum && sl.roleSum.length > numRoles) {
+        numRoles = sl.roleSum.length;
+        break;
+      }
+    }
+    if (numRoles > ROLES.length) break;
+  }
+  const roleNames = numRoles > ROLES.length ? ROLES_V5 : ROLES;
   const bestPktSlice = new Array(packets.length).fill(null);
   const bestPktMargin = new Array(packets.length).fill(-1);
 
@@ -2172,6 +3045,9 @@ function stitchPacketSlicesToLinePreds(packets, windows, windowSlicesList) {
         plain: pkt.plain,
         plainChars: pkt.plainChars,
         charStyleCodes: pkt.charStyleCodes || null,
+        charBgFlags: pkt.charBgFlags || null,
+        charBgKinds: pkt.charBgKinds || null,
+        charDimGrayFlags: pkt.charDimGrayFlags || null,
         crOverwrites: pkt.crOverwrites || 0,
         nlOpId: 0,
         lineRoleSum: new Float64Array(numRoles),
@@ -2188,7 +3064,8 @@ function stitchPacketSlicesToLinePreds(packets, windows, windowSlicesList) {
     }
 
     if (sl.nlOpId !== null) acc.nlOpId = sl.nlOpId;
-    for (let r = 0; r < numRoles; r++) acc.lineRoleSum[r] += sl.roleSum[r];
+    const rLim = Math.min(numRoles, sl.roleSum.length);
+    for (let r = 0; r < rLim; r++) acc.lineRoleSum[r] += sl.roleSum[r];
     acc.colSum += sl.colSum;
     acc.coalSum += sl.coalSum;
     acc.tokCnt += sl.tokCnt;
@@ -2215,11 +3092,14 @@ function stitchPacketSlicesToLinePreds(packets, windows, windowSlicesList) {
       plain: acc.plain,
       plainChars: acc.plainChars,
       charStyleCodes: acc.charStyleCodes,
+      charBgFlags: acc.charBgFlags,
+      charBgKinds: acc.charBgKinds,
+      charDimGrayFlags: acc.charDimGrayFlags,
       crOverwrites: acc.crOverwrites,
       nlOpId: acc.nlOpId,
       nlOp: NL_OPS[acc.nlOpId],
       roleId,
-      role: ROLES[roleId],
+      role: roleNames[roleId],
       collapseScore: acc.colSum / Math.max(1, acc.tokCnt),
       collapse: acc.colSum / Math.max(1, acc.tokCnt) > 0.0,
       coalesceScore: acc.coalSum / Math.max(1, acc.tokCnt),
@@ -2242,6 +3122,32 @@ export class TermPrismEngineV2 {
     this.ort = ort;
     this.session = session;
     this.tokenizer = new ByteBPE(tokenizerJson);
+    let auxDim = 12;
+    const metaList = Array.isArray(session?.inputMetadata)
+      ? session.inputMetadata
+      : session?.inputMetadata && typeof session.inputMetadata === "object"
+        ? Object.values(session.inputMetadata)
+        : [];
+    const auxMeta = metaList.find((m) => m && m.name === "aux_feats");
+    const lastDim = auxMeta && Array.isArray(auxMeta.shape) ? auxMeta.shape[auxMeta.shape.length - 1] : null;
+    if (typeof lastDim === "number" && lastDim >= 12) {
+      auxDim = lastDim;
+    }
+    this.auxDim = auxDim;
+
+    let numRoles = ROLES.length;
+    const outMetaList = Array.isArray(session?.outputMetadata)
+      ? session.outputMetadata
+      : session?.outputMetadata && typeof session.outputMetadata === "object"
+        ? Object.values(session.outputMetadata)
+        : [];
+    const roleMeta = outMetaList.find((m) => m && m.name === "role_logits");
+    const roleLastDim = roleMeta && Array.isArray(roleMeta.shape) ? roleMeta.shape[roleMeta.shape.length - 1] : null;
+    if (typeof roleLastDim === "number" && roleLastDim >= ROLES.length) {
+      numRoles = roleLastDim;
+    }
+    this.numRoles = numRoles;
+    this.irVersion = numRoles >= ROLES_V5.length ? 5 : 4;
   }
 
   async _inferWindow(packets, startPkt, endPkt) {
@@ -2261,20 +3167,22 @@ export class TermPrismEngineV2 {
     }
 
     const T = tokenIds.length;
+    const D = this.auxDim;
     const tokenIdsBig = new BigInt64Array(T);
-    const auxFlat = new Float32Array(T * 12);
+    const auxFlat = new Float32Array(T * D);
     const attnMask = new Float32Array(T);
     for (let i = 0; i < T; i++) {
       tokenIdsBig[i] = BigInt(tokenIds[i]);
       const f = auxFeats[i];
-      const off = i * 12;
-      for (let j = 0; j < 12; j++) auxFlat[off + j] = f[j];
+      const off = i * D;
+      const flen = Math.min(D, f.length);
+      for (let j = 0; j < flen; j++) auxFlat[off + j] = f[j];
       attnMask[i] = 1.0;
     }
 
     const feeds = {
       token_ids: new this.ort.Tensor("int64", tokenIdsBig, [1, T]),
-      aux_feats: new this.ort.Tensor("float32", auxFlat, [1, T, 12]),
+      aux_feats: new this.ort.Tensor("float32", auxFlat, [1, T, D]),
       attn_mask: new this.ort.Tensor("float32", attnMask, [1, T]),
     };
 
@@ -2297,6 +3205,7 @@ export class TermPrismEngineV2 {
       inputMode = "transcript",
       spanMode = "auto",
       carryAnsi = false,
+      irVersion = "auto",
     } = {}
   ) {
     const t0 = performance.now();
@@ -2313,6 +3222,7 @@ export class TermPrismEngineV2 {
           dropAnsi,
           dropWidth,
           maxLineTokens: Math.min(windowTokens - 4, 480),
+          auxDim: this.auxDim,
         });
         for (const p of lp) packets.push(p);
       }
@@ -2324,6 +3234,7 @@ export class TermPrismEngineV2 {
         dropWidth,
         maxLineTokens: Math.min(windowTokens - 4, 480),
         carryAnsi,
+        auxDim: this.auxDim,
       });
     }
 
@@ -2333,11 +3244,16 @@ export class TermPrismEngineV2 {
       singlePassLimit,
     });
     if (totalTokens === 0) {
+      const resolvedIr = irVersion === "auto" ? this.irVersion : irVersion;
       return {
+        irVersion: resolvedIr,
         rawSource: rawText,
         linePreds: [],
         rawBlocks: [],
         blocks: [],
+        transcriptBlocks: [],
+        hudBlocks: [],
+        hud: null,
         irText: "",
         timingMs: 0,
         inferMs: 0,
@@ -2356,7 +3272,8 @@ export class TermPrismEngineV2 {
     }
 
     const linePreds = stitchPacketSlicesToLinePreds(packets, windows, windowSlicesList);
-    const decoded = decodeLinePredictionsV2(linePreds, { spanMode, paneWidth });
+    const resolvedIr = irVersion === "auto" ? this.irVersion : irVersion;
+    const decoded = decodeLinePredictionsV2(linePreds, { spanMode, paneWidth, irVersion: resolvedIr });
     const totalMs = performance.now() - t0;
 
     return {
@@ -2382,13 +3299,28 @@ function hashPacket(p) {
     if (f) {
       const styleBits =
         (Math.round(f[3]) & 1) |
-        ((Math.round(f[4]) & 1) << 1) |
-        ((Math.round(f[5]) & 1) << 2) |
-        (((Math.round(f[6]) + 1) & 3) << 3) |
-        ((Math.round(f[7]) & 1) << 5);
-      h ^= (Math.round(f[0] * 100) << 16) ^ (Math.round(f[2] * 1000) << 6) ^ styleBits;
+        ((Math.round(f[7] || 0) & 1) << 1) |
+        ((Math.round(f[8] || 0) & 1) << 2) |
+        ((Math.round(f[9] || 0) & 1) << 3) |
+        (((Math.round(f[10] || 0) + 1) & 3) << 4) |
+        (((Math.round(f[11] || 0) + 1) & 3) << 6) |
+        ((Math.round(f[12] || 0) & 1) << 8) |
+        ((Math.round(f[13] || 0) & 1) << 9) |
+        (((Math.round((f[14] || 0) * 2) + 2) & 7) << 10) |
+        (((Math.round(f[15] || 0) + 1) & 3) << 13);
+      h ^= (Math.round(f[0] * 100) << 16) ^ (Math.round(f[2] * 1000) << 15) ^ styleBits;
       h = Math.imul(h, 16777619) >>> 0;
     }
+  }
+  if (p.charBgFlags && p.charBgFlags.length > 0) {
+    let bgCnt = 0;
+    let bkSum = 0;
+    for (let k = 0; k < p.charBgFlags.length; k++) {
+      if (p.charBgFlags[k]) bgCnt++;
+      if (p.charBgKinds && k < p.charBgKinds.length) bkSum += p.charBgKinds[k];
+    }
+    h ^= (bgCnt << 8) ^ (bkSum & 255);
+    h = Math.imul(h, 16777619) >>> 0;
   }
   return h >>> 0;
 }
@@ -2413,6 +3345,7 @@ export class TermPrismStream {
       inputMode: "transcript",
       spanMode: "auto",
       carryAnsi: false,
+      irVersion: "auto",
       maxCachedWindows: 96,
       ...options,
     };
@@ -2498,6 +3431,7 @@ export class TermPrismStream {
         dropAnsi: this.options.dropAnsi,
         dropWidth: this.options.dropWidth,
         maxLineTokens,
+        auxDim: this.engine.auxDim,
       });
       pkts._rawLine = lines[li];
       this._linePackets[li] = pkts;
@@ -2516,6 +3450,7 @@ export class TermPrismStream {
         dropAnsi: this.options.dropAnsi,
         dropWidth: this.options.dropWidth,
         maxLineTokens,
+        auxDim: this.engine.auxDim,
       });
     }
     return this._inferIncremental(rawSource);
@@ -2539,12 +3474,17 @@ export class TermPrismStream {
     });
 
     if (totalTokens === 0) {
+      const resolvedIr = this.options.irVersion === "auto" ? this.engine.irVersion : this.options.irVersion;
       const empty = {
+        irVersion: resolvedIr,
         revision: myRev,
         rawSource,
         linePreds: [],
         rawBlocks: [],
         blocks: [],
+        transcriptBlocks: [],
+        hudBlocks: [],
+        hud: null,
         irText: "",
         timingMs: 0,
         inferMs: 0,
@@ -2595,7 +3535,12 @@ export class TermPrismStream {
 
     if (myRev !== this.revision) return null;
     const linePreds = stitchPacketSlicesToLinePreds(packets, windows, windowSlicesList);
-    const decoded = decodeLinePredictionsV2(linePreds, { spanMode: this.options.spanMode, paneWidth: this.options.paneWidth });
+    const resolvedIr = this.options.irVersion === "auto" ? this.engine.irVersion : this.options.irVersion;
+    const decoded = decodeLinePredictionsV2(linePreds, {
+      spanMode: this.options.spanMode,
+      paneWidth: this.options.paneWidth,
+      irVersion: resolvedIr,
+    });
     const totalMs = performance.now() - t0;
 
     const result = {

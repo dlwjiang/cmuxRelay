@@ -290,7 +290,9 @@ export interface TermPrismTable {
   alignments: Array<'left' | 'right'>;
 }
 
-export type TermPrismModelId = 'v4-tiny' | 'v3-tiny' | 'v3-small';
+export type TermPrismModelId = 'v5-tiny' | 'v4-tiny' | 'v3-tiny' | 'v3-small';
+
+export type TermPrismBgKind = 'none' | 'neutral' | 'chromatic';
 
 export interface TermPrismAnsiStyle {
   start: number;
@@ -300,10 +302,49 @@ export interface TermPrismAnsiStyle {
   dim?: boolean;
 }
 
+export interface TermPrismDividerMeta {
+  label: string;
+}
+
+export interface TermPrismChecklistItemMeta {
+  state: 'done' | 'active' | 'pending' | 'failed';
+  marker: string;
+  treePrefix: string | null;
+  level: number;
+}
+
+export interface TermPrismListItemMeta {
+  marker: string;
+  ordered: boolean;
+  level: number;
+}
+
+export interface TermPrismToolCallMeta {
+  kind: 'read' | 'run' | 'edit' | 'search' | 'summary' | 'other';
+  verb: string;
+  detail: string;
+  count: number | null;
+}
+
+export interface TermPrismHudSummary {
+  composerText: string | null;
+  hints: string[];
+  statusLines: string[];
+  activeSteps: {
+    completed: number;
+    total: number;
+    label: string;
+  } | null;
+}
+
 export interface TermPrismBlock {
   role: string;
+  baseRole?: string;
   text: string;
   indent?: number;
+  hasBg?: boolean;
+  bgKind?: TermPrismBgKind;
+  isDim?: boolean;
   collapse?: boolean;
   coalesce?: boolean;
   timestamp?: string | null;
@@ -313,6 +354,10 @@ export interface TermPrismBlock {
   progress?: TermPrismProgress | null;
   supersededFrames?: number;
   table?: TermPrismTable | null;
+  divider?: TermPrismDividerMeta;
+  checklistItem?: TermPrismChecklistItemMeta;
+  listItem?: TermPrismListItemMeta;
+  toolCall?: TermPrismToolCallMeta;
   coalesceCount?: number;
   coalescedItems?: string[];
   latenciesMs?: number[];
@@ -328,6 +373,7 @@ export interface TermPrismParseStats {
   cachedWindows: number;
   inferredWindows: number;
   paneWidth?: number | null;
+  irVersion?: number;
   model: TermPrismModelId;
   runtimeVersion: string;
   cacheHit: boolean;
@@ -336,7 +382,9 @@ export interface TermPrismParseStats {
 export interface TermPrismParseResult {
   surfaceRef?: string;
   hash: string;
+  irVersion?: number;
   blocks: TermPrismBlock[];
+  hud?: TermPrismHudSummary | null;
   stats: TermPrismParseStats;
 }
 

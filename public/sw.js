@@ -1,5 +1,12 @@
 const CACHE_PREFIX = 'cmux-remote-';
-const CACHE_NAME = 'cmux-remote-v29';
+const CACHE_NAME = 'cmux-remote-v34';
+const NETWORK_FIRST_ASSETS = new Set(['/', '/index.html', '/styles.css', '/app.js']);
+const STATIC_ICON_ASSETS = [
+  '/manifest.webmanifest',
+  '/icon.svg',
+  '/apple-touch-icon.png',
+  '/icon-512.png',
+];
 const PRECACHE_ASSETS = [
   '/',
   '/index.html',
@@ -9,7 +16,8 @@ const PRECACHE_ASSETS = [
   '/icon.svg',
   '/apple-touch-icon.png',
 ];
-const SHELL_ALLOWLIST = new Set([...PRECACHE_ASSETS, '/icon-512.png']);
+const SHELL_ALLOWLIST = new Set([...PRECACHE_ASSETS, ...STATIC_ICON_ASSETS]);
+const NETWORK_FIRST_TIMEOUT_MS = 2500;
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -18,15 +26,25 @@ self.addEventListener('install', (event) => {
       .then((cache) =>
         Promise.all(
           PRECACHE_ASSETS.map(async (assetUrl) => {
-            const res = await fetch(new Request(assetUrl, { cache: 'no-cache' }));
-            if (res.ok) {
-              await cache.put(assetUrl, res);
+            try {
+              const res = await fetch(new Request(assetUrl, { cache: 'no-store' }));
+              if (res.ok) {
+                await cache.put(assetUrl, res);
+              }
+            } catch {
+              // Never abort SW activation if one asset fails during a flaky mobile wakeup.
             }
           })
         )
       )
       .then(() => self.skipWaiting())
   );
+});
+
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'relay_skip_waiting') {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener('activate', (event) => {
@@ -44,6 +62,39 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+function fetchWithTimeout(request, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const ac = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      if (ac) {
+        try {
+          ac.abort();
+        } catch {
+          // ignore
+        }
+      }
+      reject(new Error('SW network timeout'));
+    }, timeoutMs);
+
+    fetch(request, ac ? { cache: 'no-store', signal: ac.signal } : { cache: 'no-store' })
+      .then((res) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(res);
+      })
+      .catch((err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      });
+  });
+}
+
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
   if (
@@ -56,7 +107,30 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Stale-while-revalidate for static shell assets: instant warm opens while refreshing in background.
+  // Network-first for HTML/JS/CSS shell so iOS PWA never gets trapped on an older UI build;
+  // fall back to cached shell only when offline or the network takes >2.5s.
+  if (NETWORK_FIRST_ASSETS.has(url.pathname)) {
+    event.respondWith(
+      caches.open(CACHE_NAME).then(async (cache) => {
+        try {
+          const fresh = await fetchWithTimeout(event.request, NETWORK_FIRST_TIMEOUT_MS);
+          if (fresh && fresh.ok) {
+            await cache.put(event.request, fresh.clone()).catch(() => {});
+            return fresh;
+          }
+          const cached = await cache.match(event.request);
+          return cached || fresh;
+        } catch {
+          const cached = await cache.match(event.request);
+          if (cached) return cached;
+          return new Response('Offline', { status: 503, statusText: 'Service Unavailable' });
+        }
+      })
+    );
+    return;
+  }
+
+  // Stale-while-revalidate for icons and manifest.
   event.respondWith(
     caches.open(CACHE_NAME).then(async (cache) => {
       const cached = await cache.match(event.request);

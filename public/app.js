@@ -1,6 +1,6 @@
 const $ = (id) => document.getElementById(id);
 
-const UI_VERSION = 'v29';
+const UI_VERSION = 'v34';
 const VALID_THEMES = ['light', 'dark'];
 const VALID_RENDER_MODES = ['classic', 'prism'];
 const THEME_COLORS = {
@@ -25,6 +25,8 @@ const SSE_READY_AFTER_OPEN_TIMEOUT_MS = 8000;
 const SSE_LIVENESS_MIN_MS = 35000;
 const HEALTH_PROBE_TIMEOUT_MS = 8000;
 const SELECT_REQUEST_TIMEOUT_MS = 8000;
+const VISIBILITY_DISCONNECT_GRACE_MS = 4000;
+const QUICK_RESUME_LIVENESS_MS = 2500;
 
 const TERMINAL_LOADING_QUIPS = [
   'Tuning into the PTY…',
@@ -57,6 +59,9 @@ const appState = {
   sseConnectTimer: null,
   sseLivenessTimer: null,
   sseHeartbeatMs: null,
+  visibilityHideTimer: null,
+  hiddenSinceAt: null,
+  quickResumeTimer: null,
   reconnectAttempt: 0,
   bridgeVersion: null,
   bridgeVersionObserved: false,
@@ -284,13 +289,36 @@ function applyTermFontSizeToElement(sizePx) {
 applyTheme(appState.theme);
 applyTermFontSizeToElement(appState.termFontSize);
 
+let swRegistrationPromise = null;
+let lastSwUpdateCheckAt = 0;
+
+function checkForSwUpdate({ force = false } = {}) {
+  if (!('serviceWorker' in navigator) || !swRegistrationPromise) return;
+  const now = Date.now();
+  if (!force && now - lastSwUpdateCheckAt < 60_000) return;
+  lastSwUpdateCheckAt = now;
+  swRegistrationPromise
+    .then((reg) => {
+      if (!reg) return;
+      if (reg.waiting) {
+        try {
+          reg.waiting.postMessage({ type: 'relay_skip_waiting' });
+        } catch {
+          // ignore
+        }
+      }
+      return reg.update().catch(() => {});
+    })
+    .catch(() => {});
+}
+
 if ('serviceWorker' in navigator) {
   const hadController = Boolean(navigator.serviceWorker.controller);
   let swReloading = false;
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (!hadController || swReloading) return;
     swReloading = true;
-    window.location.reload();
+    window.location.replace(`/?_v=${encodeURIComponent(appState.bridgeVersion || String(Date.now()))}`);
   });
   navigator.serviceWorker.addEventListener('message', (event) => {
     const msg = event.data;
@@ -305,7 +333,9 @@ if ('serviceWorker' in navigator) {
       }
     }
   });
-  navigator.serviceWorker.register('/sw.js').catch(() => {});
+  swRegistrationPromise = navigator.serviceWorker
+    .register('/sw.js', { updateViaCache: 'none' })
+    .catch(() => null);
 }
 
 function saveCachedSnapshot(snapshot) {
@@ -830,6 +860,11 @@ function updateBridgeVersion(version) {
   appState.bridgeVersionObserved = true;
   appState.bridgeVersion = typeof version === 'string' && version.trim() ? version.trim() : null;
   renderVersionFooter();
+  const uiNum = parseVersionNumber(UI_VERSION);
+  const brNum = parseVersionNumber(appState.bridgeVersion);
+  if (uiNum !== null && brNum !== null && brNum > uiNum) {
+    checkForSwUpdate({ force: true });
+  }
 }
 
 function renderVersionFooter() {
@@ -878,20 +913,35 @@ function renderVersionFooter() {
 
 async function reloadFreshApp() {
   try {
-    if ('serviceWorker' in navigator) {
-      const regs = await navigator.serviceWorker.getRegistrations();
-      await Promise.all(regs.map((r) => r.update().catch(() => {})));
-    }
     if ('caches' in window) {
       const keys = await caches.keys();
       await Promise.all(
         keys.filter((k) => k.startsWith('cmux-remote-')).map((k) => caches.delete(k))
       );
     }
+    if ('serviceWorker' in navigator) {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      await Promise.race([
+        Promise.all(
+          regs.map(async (r) => {
+            await r.update().catch(() => {});
+            if (r.waiting) {
+              try {
+                r.waiting.postMessage({ type: 'relay_skip_waiting' });
+              } catch {
+                // ignore
+              }
+            }
+          })
+        ),
+        new Promise((resolve) => setTimeout(resolve, 1500)),
+      ]);
+    }
   } catch {
     // best-effort cache clear
   }
-  window.location.reload();
+  const cacheBust = encodeURIComponent(appState.bridgeVersion || String(Date.now()));
+  window.location.replace(`/?_v=${cacheBust}`);
 }
 
 function showForbidden(reason) {
@@ -3435,7 +3485,198 @@ const TP_PROSE_LIST_MARKER_RE = /^\s*(?:\d{1,3}[.)]|[•●▪◦‣⁃\-*])\s+/
 const TP_PROSE_LIST_PARTS_RE = /^(\s*)(\d{1,3}[.)]|[•●▪◦‣⁃\-*])(\s+)([\s\S]*)$/;
 const TP_PROSE_LIST_LEAD_RE = /^(\s*(?:\d{1,3}[.)]|[•●▪◦‣⁃\-*])\s+)([^:\n.!?]{2,40}?)(?::(?:\s|$)|\s+[—–-]\s+)/;
 const TP_PROSE_BODY_LEAD_RE = /^([^:\n.!?]{2,40}?)(?::(?:\s|$)|\s+[—–-]\s+)/;
+const TP_USER_PROMPT_RE = /^\s*([❯›>])(?:\s+([\s\S]*)|)$/;
+const TP_MD_CALLOUT_RE = /^\s*>\s*(?:\[![A-Z]+\]|(?:Note|Tip|Important|Warning|Caution)\s*:)/i;
+const TP_STATUS_FOOTER_RE = /^(?:[>❯›]\s*)?esc\s+to\s+cancel\b/i;
+const TP_INLINE_DIVIDER_RE = /^[─━═┄┅┈┉]{3,}\s+(.+?)(?:\s+[─━═┄┅┈┉]{3,})?$/;
+const TP_INLINE_THOUGHT_RE = /^[○●▸▾]\s*Thought for\s+\d/i;
+const TP_STEP_HEADER_RE = /^(?:[\u2800-\u28ff◐◑◒◓•●○]\s+)?\d+\s*\/\s*\d+\s+steps?\b/i;
+const TP_CHECKLIST_ITEM_RE = /^(?:(?:[└├│╰╭][─━]?\s*)+)?(✓|✔|☑|✅|●|◉|◐|◑|⏳|🔄|○|◎|☐|□|✗|✘|✕|❌|\[[ xX~-]\])\s+([\s\S]+)$/;
+const TP_COLLAPSED_ACTIONS_RE = /^(?:…|\.{2,3})\s*\d+\s+more\s+(?:actions?|steps?|items?|lines?|files?|tools?|edits?|matches?|results?)\b/i;
+const TP_TOOL_LEAD_BULLET_RE = /^\s*[•●▪◦‣⁃⏺◆◇⚡▶]\s+/;
+const TP_TOOL_VERB_RE = /^((?:Explored|Read|Reading|Searched|Searching|Listed|Viewed|Viewing|Inspected|Checked|Grep|Glob|Find|Found|Ran|Running|Executed|Command|Shell|Bash|Tested|Edited|Editing|Wrote|Writing|Created|Updated|Patched|Added|Saved|Deleted|Removed|Failed)\b(?:\s+\d+\s+[a-zA-Z]+)?)/i;
 const TP_ANSI_TONES = new Set(['red', 'green', 'yellow', 'blue', 'magenta', 'cyan']);
+
+function classifyPrismToolTone(cleanText, ansiStyles, toolCall) {
+  const firstTone = Array.isArray(ansiStyles)
+    ? ansiStyles.find((st) => st && st.start <= 2 && st.tone && TP_ANSI_TONES.has(st.tone))?.tone
+    : null;
+  if (firstTone === 'yellow') return 'warn';
+  if (firstTone === 'green') return 'good';
+  if (firstTone === 'red') return 'err';
+  if (firstTone === 'blue' || firstTone === 'cyan') return 'accent';
+  if (toolCall && typeof toolCall.kind === 'string') {
+    if (toolCall.kind === 'run') return 'warn';
+    if (toolCall.kind === 'edit') return 'good';
+    if (toolCall.kind === 'read' || toolCall.kind === 'search') return 'accent';
+  }
+  if (/^(?:Ran|Running|Executed|Command|Shell|Bash|Tested)\b/i.test(cleanText)) return 'warn';
+  if (/^(?:Edited|Editing|Wrote|Writing|Created|Updated|Patched|Added|Saved)\b/i.test(cleanText)) return 'good';
+  if (/^(?:Failed|Error|Deleted|Removed)\b/i.test(cleanText)) return 'err';
+  return 'accent';
+}
+
+function resolvePrismEffectiveRoles(visible) {
+  const roles = visible.map((b) => b?.role || 'prose');
+  for (let i = 0; i < visible.length; i++) {
+    const b = visible[i];
+    const r = roles[i];
+    if (!b) continue;
+    const text = typeof b.text === 'string' ? b.text : '';
+    const trimmed = text.trim();
+
+    if (r === 'user_turn' || r === 'prompt') {
+      if (TP_STATUS_FOOTER_RE.test(trimmed)) {
+        roles[i] = 'status_footer';
+      } else {
+        roles[i] = 'user_turn';
+      }
+      continue;
+    }
+    if (r === 'hud') {
+      if (TP_STEP_HEADER_RE.test(trimmed)) {
+        roles[i] = 'step_header';
+      } else if (
+        /^(?:[•●○▪▫◦‣⁃\-*]|\d+[.)])\s+\S/.test(trimmed) &&
+        !TP_STATUS_FOOTER_RE.test(trimmed)
+      ) {
+        // Guard against mid-list bullets containing "·" misclassified as @hud
+        roles[i] = 'list_item';
+      } else {
+        roles[i] = 'status_footer';
+      }
+      continue;
+    }
+    if (r === 'divider') {
+      roles[i] = 'inline_divider';
+      continue;
+    }
+    if (r === 'checklist_item' || r === 'list_item' || r === 'tool_call') {
+      continue;
+    }
+    if (TP_STATUS_FOOTER_RE.test(trimmed)) {
+      roles[i] = 'status_footer';
+      continue;
+    }
+    if (r === 'prose' && TP_INLINE_DIVIDER_RE.test(trimmed)) {
+      roles[i] = 'inline_divider';
+      continue;
+    }
+    if (r === 'prose' && TP_INLINE_THOUGHT_RE.test(trimmed)) {
+      roles[i] = 'thought_inline';
+      continue;
+    }
+    if (r === 'prose' && TP_STEP_HEADER_RE.test(trimmed)) {
+      roles[i] = 'step_header';
+      continue;
+    }
+    if (
+      r === 'prose' &&
+      TP_CHECKLIST_ITEM_RE.test(trimmed) &&
+      i > 0 &&
+      (roles[i - 1] === 'step_header' || roles[i - 1] === 'checklist_item')
+    ) {
+      roles[i] = 'checklist_item';
+      continue;
+    }
+    if (r !== 'prose' && r !== 'code_diff') continue;
+    if (b.indent && b.indent > 0) continue;
+    const pm = TP_USER_PROMPT_RE.exec(text);
+    if (!pm) continue;
+    if (TP_MD_CALLOUT_RE.test(text)) continue;
+
+    const caret = pm[1];
+    const body = (pm[2] || '').trim();
+    const lines = trimmed.split('\n');
+    const isLast = i === visible.length - 1;
+    const next1 = visible[i + 1];
+    const next2 = visible[i + 2];
+    const nextIsAgentWork =
+      (next1 &&
+        (next1.role === 'thought' ||
+          next1.role === 'tool_call' ||
+          next1.role === 'divider' ||
+          TP_INLINE_THOUGHT_RE.test((next1.text || '').trim()) ||
+          TP_INLINE_DIVIDER_RE.test((next1.text || '').trim()))) ||
+      (next2 &&
+        (next2.role === 'thought' ||
+          next2.role === 'tool_call' ||
+          TP_INLINE_THOUGHT_RE.test((next2.text || '').trim())));
+    const hasNeutralBg = Boolean(b.hasBg && b.bgKind !== 'chromatic');
+
+    if (r === 'code_diff') {
+      // Only rescue short 1-2 line misclassified prompts (e.g. `> f`), never diffs or multi-line code blocks
+      if (lines.length > 2) continue;
+      if (/^(?:@@|\+\+\+|---)/.test(trimmed) || /[;{}]$/.test(body)) continue;
+      if (hasNeutralBg || isLast || caret !== '>' || nextIsAgentWork) {
+        roles[i] = 'user_turn';
+      }
+      continue;
+    }
+
+    // r === 'prose': promote on strong neutral ANSI background signal, unambiguous caret, turn boundary, or trailing composer
+    if (hasNeutralBg || caret !== '>' || nextIsAgentWork || isLast) {
+      roles[i] = 'user_turn';
+    }
+  }
+  return roles;
+}
+
+function renderPrismToolRowHtml(block) {
+  const rawText = typeof block.text === 'string' ? block.text : '';
+  const trimmed = rawText.trim();
+  if (block.toolCall?.kind === 'summary' || TP_COLLAPSED_ACTIONS_RE.test(trimmed)) {
+    return `<div class="tp-tool-summary-row">${escapeHtml(trimmed)}</div>`;
+  }
+  const leadMatch = TP_TOOL_LEAD_BULLET_RE.exec(rawText);
+  const shift = leadMatch ? Array.from(leadMatch[0]).length : 0;
+  const totalLen = Array.from(rawText).length;
+  const cleanText = leadMatch ? rawText.slice(leadMatch[0].length) : rawText;
+  const shiftedSpans = shift > 0 ? slicePrismRuns(block.spans, shift, totalLen) : block.spans;
+  const shiftedAnsi = shift > 0 ? slicePrismRuns(block.ansiStyles, shift, totalLen) : block.ansiStyles;
+
+  const tone = classifyPrismToolTone(cleanText, block.ansiStyles, block.toolCall);
+  const dotCls =
+    tone === 'warn'
+      ? 'tp-inline-dot-warn'
+      : tone === 'good'
+        ? 'tp-inline-dot-good'
+        : tone === 'err'
+          ? 'tp-inline-dot-err'
+          : 'tp-inline-dot-accent';
+
+  // Highlight leading verb phrase (e.g. "Explored 1 file", "Ran 2 commands", "Edited 2 files")
+  let contentHtml = '';
+  const vm = TP_TOOL_VERB_RE.exec(cleanText);
+  if (vm) {
+    const verb = vm[1];
+    const verbLen = Array.from(verb).length;
+    const restText = cleanText.slice(verb.length);
+    const cleanTotal = Array.from(cleanText).length;
+    const restSpans = slicePrismRuns(shiftedSpans, verbLen, cleanTotal);
+    const restAnsi = slicePrismRuns(shiftedAnsi, verbLen, cleanTotal);
+    contentHtml =
+      `<span class="tp-tool-verb is-${tone}">${escapeHtml(verb)}</span>` +
+      renderPrismSpansHtml(restText, restSpans, restAnsi);
+  } else {
+    contentHtml = renderPrismSpansHtml(cleanText, shiftedSpans, shiftedAnsi);
+  }
+
+  const metaBits = [];
+  if (block.timestamp) {
+    const tsRange =
+      block.lastTimestamp && block.lastTimestamp !== block.timestamp
+        ? `${block.timestamp}–${block.lastTimestamp}`
+        : block.timestamp;
+    metaBits.push(`<span class="tp-ts">${escapeHtml(tsRange)}</span>`);
+  }
+  if (block.source) {
+    metaBits.push(`<span class="tp-src">${escapeHtml(block.source)}</span>`);
+  }
+  const metaHtml = metaBits.length > 0 ? `<span class="tp-tool-meta">${metaBits.join(' · ')}</span>` : '';
+
+  return `<div class="tp-tool-row"><span class="tp-inline-dot ${dotCls}" aria-hidden="true"></span><div class="tp-tool-line">${contentHtml}${metaHtml}</div></div>`;
+}
 
 function slicePrismRuns(runs, start, end) {
   if (!Array.isArray(runs) || runs.length === 0) return [];
@@ -3643,21 +3884,31 @@ function renderPrismProseHtml(text, spans, ansiStyles, options = {}) {
   return renderPrismSpansHtml(raw, baseSpans, baseAnsi);
 }
 
-function computePrismIndentLevels(visible) {
+function computePrismIndentLevels(visible, effectiveRoles) {
   const levels = new Array(visible.length).fill(0);
   let i = 0;
   while (i < visible.length) {
-    const role = visible[i]?.role || 'prose';
-    if (role !== 'prose') {
+    const role = (effectiveRoles ? effectiveRoles[i] : visible[i]?.role) || 'prose';
+    if (role !== 'prose' && role !== 'list_item') {
       i++;
       continue;
     }
     const runIndices = [];
     let j = i;
     while (j < visible.length) {
-      const r = visible[j]?.role || 'prose';
-      if (r === 'prompt' || r === 'thought' || r === 'tool_call') break;
-      if (r === 'prose') runIndices.push(j);
+      const r = (effectiveRoles ? effectiveRoles[j] : visible[j]?.role) || 'prose';
+      if (
+        r === 'user_turn' ||
+        r === 'prompt' ||
+        r === 'thought' ||
+        r === 'thought_inline' ||
+        r === 'tool_call' ||
+        r === 'status_footer' ||
+        r === 'inline_divider'
+      ) {
+        break;
+      }
+      if (r === 'prose' || r === 'list_item') runIndices.push(j);
       j++;
     }
     if (runIndices.length > 0) {
@@ -3697,7 +3948,9 @@ function isPrismSectionHeading(visible, index, isListItem) {
   const next = visible[index + 1];
   if (!next) return false;
   const nextRole = next.role || 'prose';
-  if (nextRole === 'table' || nextRole === 'code_diff') return true;
+  if (nextRole === 'table' || nextRole === 'code_diff' || nextRole === 'list_item' || nextRole === 'checklist_item') {
+    return true;
+  }
   if (nextRole === 'prose') {
     const nextText = (next.text || '').trim();
     if (TP_PROSE_LIST_MARKER_RE.test(nextText)) return true;
@@ -3734,7 +3987,7 @@ function isPrismDuplicateDockedFooter(block, isNearEnd, hasOtherContent = false)
   if (!isNearEnd) return false;
   const text = (block.text || '').trim();
   if (!text) return true;
-  if (block.role === 'prompt' && /^[❯›>$]\s*$/.test(text)) {
+  if ((block.role === 'prompt' || block.role === 'hud') && /^[❯›>$]\s*$/.test(text)) {
     return Boolean(appState.lastDockedStatusHtml) || hasOtherContent;
   }
   if (!appState.lastDockedStatusHtml) return false;
@@ -3745,7 +3998,7 @@ function isPrismDuplicateDockedFooter(block, isNearEnd, hasOtherContent = false)
 function renderPrismLoading(message) {
   if (!els.prismOutput) return;
   appState.prismShowingPlaceholder = true;
-  els.prismOutput.innerHTML = `<div class="tp-state-card" role="status" aria-live="polite"><div class="tp-state-head"><span class="inline-spinner" aria-hidden="true"></span><span>${escapeHtml(message || 'Structuring terminal with TermPrism v4…')}</span></div><span class="muted">Running local ONNX inference on your Mac bridge.</span></div>`;
+  els.prismOutput.innerHTML = `<div class="tp-state-card" role="status" aria-live="polite"><div class="tp-state-head"><span class="inline-spinner" aria-hidden="true"></span><span>${escapeHtml(message || 'Structuring terminal with TermPrism v5…')}</span></div><span class="muted">Running local ONNX inference on your Mac bridge.</span></div>`;
 }
 
 function renderPrismError(message) {
@@ -3786,13 +4039,13 @@ function renderPrismBlocks(blocks, stats, surfaceKey) {
       b &&
       b.role !== 'blank' &&
       b.role !== 'chrome' &&
-      !(b.role === 'prompt' && /^\s*[❯›>$]?\s*$/.test(b.text || ''))
+      !((b.role === 'prompt' || b.role === 'hud') && /^\s*[❯›>$]?\s*$/.test(b.text || ''))
   );
   const visible = [];
   for (let i = 0; i < list.length; i++) {
     const b = list[i];
     if (!b || b.role === 'blank' || b.role === 'chrome') continue;
-    if (isPrismDuplicateDockedFooter(b, i >= list.length - 3, hasNonEmptyContent)) continue;
+    if (isPrismDuplicateDockedFooter(b, i >= list.length - 4, hasNonEmptyContent)) continue;
     visible.push(b);
   }
 
@@ -3801,31 +4054,152 @@ function renderPrismBlocks(blocks, stats, surfaceKey) {
     return;
   }
 
-  const indentLevels = computePrismIndentLevels(visible);
+  const effectiveRoles = resolvePrismEffectiveRoles(visible);
+  const indentLevels = computePrismIndentLevels(visible, effectiveRoles);
   const frag = document.createDocumentFragment();
+  let checklistTreeOffset = 0;
   for (let i = 0; i < visible.length; i++) {
     const b = visible[i];
-    const role = b.role || 'prose';
+    const role = effectiveRoles[i] || 'prose';
     const text = typeof b.text === 'string' ? b.text : '';
     const detailKey = getPrismBlockDetailKey(surfaceKey, b, i);
+    if (role !== 'checklist_item') {
+      checklistTreeOffset = 0;
+    }
 
-    if (role === 'prompt') {
-      const prefixMatch = /^\s*[❯›>$]\s*/.exec(text);
+    if (role === 'user_turn' || role === 'prompt') {
+      const prefixMatch = /^\s*([❯›>$])\s*/.exec(text);
+      const caret = prefixMatch ? prefixMatch[1] : '>';
       const cleaned = prefixMatch ? text.slice(prefixMatch[0].length) : text;
       const shift = prefixMatch ? Array.from(prefixMatch[0]).length : 0;
       const totalLen = Array.from(text).length;
       const shiftedSpans = shift > 0 ? slicePrismRuns(b.spans, shift, totalLen) : b.spans;
       const shiftedAnsi = shift > 0 ? slicePrismRuns(b.ansiStyles, shift, totalLen) : b.ansiStyles;
       const isEmptyPrompt = cleaned.trim().length === 0;
+      const prevRole = i > 0 ? effectiveRoles[i - 1] : null;
+      if (i > 0 && !isEmptyPrompt && prevRole !== 'user_turn' && prevRole !== 'prompt') {
+        const sep = document.createElement('div');
+        sep.className = 'tp-turn-divider';
+        sep.setAttribute('aria-hidden', 'true');
+        frag.appendChild(sep);
+      }
       const el = document.createElement('div');
       el.className = isEmptyPrompt ? 'tp-block tp-prompt tp-prompt-empty' : 'tp-block tp-prompt';
       const bodyHtml = isEmptyPrompt ? '' : renderPrismSpansHtml(cleaned, shiftedSpans, shiftedAnsi);
-      el.innerHTML = `<span class="tp-prompt-caret" aria-hidden="true">❯</span><span class="tp-prompt-body">${bodyHtml}</span>`;
+      el.innerHTML = `<span class="tp-prompt-caret" aria-hidden="true">${escapeHtml(caret)}</span><span class="tp-prompt-body">${bodyHtml}</span>`;
+      frag.appendChild(el);
+      continue;
+    }
+
+    if (role === 'inline_divider') {
+      const m = TP_INLINE_DIVIDER_RE.exec(text.trim());
+      const label = b.divider?.label || (m ? m[1].trim() : text.trim());
+      const el = document.createElement('div');
+      el.className = 'tp-block tp-inline-divider';
+      el.innerHTML = `<span>${escapeHtml(label)}</span>`;
+      frag.appendChild(el);
+      continue;
+    }
+
+    if (role === 'status_footer') {
+      const cleaned = text.trim().replace(/^[>❯›]\s*/, '');
+      const parts = cleaned.split(/\s{3,}/).filter(Boolean);
+      const el = document.createElement('div');
+      el.className = 'tp-block tp-status-footer';
+      el.innerHTML =
+        parts.length >= 2
+          ? `<span class="tp-status-footer-left">${escapeHtml(parts[0])}</span><span class="tp-status-footer-right">${escapeHtml(parts.slice(1).join(' · '))}</span>`
+          : `<span>${escapeHtml(cleaned)}</span>`;
+      frag.appendChild(el);
+      continue;
+    }
+
+    if (role === 'step_header') {
+      const el = document.createElement('div');
+      el.className = 'tp-block tp-step-header';
+      el.innerHTML = renderPrismSpansHtml(text, b.spans, b.ansiStyles);
+      frag.appendChild(el);
+      continue;
+    }
+
+    if (role === 'checklist_item') {
+      const cm = TP_CHECKLIST_ITEM_RE.exec(text.trim());
+      const el = document.createElement('div');
+      el.className = 'tp-block tp-checklist-item';
+      const rawCheckLevel =
+        typeof b.checklistItem?.level === 'number' && b.checklistItem.level > 0
+          ? b.checklistItem.level
+          : 0;
+      if (b.checklistItem?.treePrefix && rawCheckLevel === 0) {
+        checklistTreeOffset = 1;
+      }
+      const checkLevel = Math.min(3, Math.max(0, rawCheckLevel - (b.checklistItem?.treePrefix ? 0 : checklistTreeOffset)));
+      if (checkLevel > 0) {
+        el.style.setProperty('--tp-check-level', String(checkLevel));
+      }
+      if (cm) {
+        const icon = b.checklistItem?.marker || cm[1];
+        const body = cm[2];
+        const state = b.checklistItem?.state;
+        const iconCls =
+          state === 'done'
+            ? 'is-done'
+            : state === 'active'
+              ? 'is-active'
+              : state === 'failed'
+                ? 'is-err'
+                : state === 'pending'
+                  ? 'is-pending'
+                  : icon === '✓' || icon === '✔' || icon === '☑' || icon === '✅'
+                    ? 'is-done'
+                    : icon === '●' || icon === '◉'
+                      ? 'is-active'
+                      : icon === '✗' || icon === '✘' || icon === '✕' || icon === '❌'
+                        ? 'is-err'
+                        : 'is-pending';
+        const prefixLen = Array.from(text.slice(0, text.length - body.length)).length;
+        const totalLen = Array.from(text).length;
+        const bodySpans = slicePrismRuns(b.spans, prefixLen, totalLen);
+        const bodyAnsi = slicePrismRuns(b.ansiStyles, prefixLen, totalLen);
+        el.innerHTML = `<span class="tp-check-icon ${iconCls}" aria-hidden="true">${escapeHtml(icon)}</span><span class="tp-check-body ${iconCls}">${renderPrismSpansHtml(body, bodySpans, bodyAnsi)}</span>`;
+      } else {
+        el.innerHTML = renderPrismSpansHtml(text, b.spans, b.ansiStyles);
+      }
+      frag.appendChild(el);
+      continue;
+    }
+
+    if (role === 'thought_inline') {
+      const el = document.createElement('div');
+      el.className = 'tp-block tp-thought-inline';
+      const headMatch = /^([○●▸▾]\s*Thought for\s+\S+)(.*)$/i.exec(text.trim());
+      if (headMatch) {
+        el.innerHTML = `<span class="tp-thought-inline-head">${escapeHtml(headMatch[1])}</span><span class="tp-thought-inline-rest">${escapeHtml(headMatch[2])}</span>`;
+      } else {
+        el.innerHTML = renderPrismSpansHtml(text, b.spans, b.ansiStyles);
+      }
       frag.appendChild(el);
       continue;
     }
 
     if (role === 'thought') {
+      const lines = text.split('\n');
+      const firstLine = (lines[0] || 'Reasoning').trim();
+      const hasExplicitThoughtPrefix = /^[○●▸▾]?\s*Thought\b/i.test(firstLine);
+      const cleanedFirst = firstLine.replace(/^[○●▸▾]\s*/, '');
+      // Single-line collapsed thought summary (e.g. "○ Thought for 1m 19s (...)") -> flat quiet line, no empty disclosure box
+      if (lines.length === 1 && hasExplicitThoughtPrefix) {
+        const el = document.createElement('div');
+        el.className = 'tp-block tp-thought-inline';
+        const hm = /^(Thought for\s+\S+)(.*)$/i.exec(cleanedFirst);
+        if (hm) {
+          el.innerHTML = `<span class="tp-thought-inline-head">○ ${escapeHtml(hm[1])}</span><span class="tp-thought-inline-rest">${escapeHtml(hm[2])}</span>`;
+        } else {
+          el.innerHTML = renderPrismSpansHtml(text, b.spans, b.ansiStyles);
+        }
+        frag.appendChild(el);
+        continue;
+      }
       const details = document.createElement('details');
       details.className = 'tp-block tp-thought';
       const saved = prismDetailsState.get(detailKey);
@@ -3833,10 +4207,12 @@ function renderPrismBlocks(blocks, stats, surfaceKey) {
       details.addEventListener('toggle', () => {
         prismDetailsState.set(detailKey, details.open);
       });
-      const firstLine = text.split('\n')[0] || 'Reasoning';
-      const preview = firstLine.length > 72 ? `${firstLine.slice(0, 72)}…` : firstLine;
+      const preview = cleanedFirst.length > 84 ? `${cleanedFirst.slice(0, 84)}…` : cleanedFirst;
       const summary = document.createElement('summary');
-      summary.innerHTML = `<span class="tp-chevron" aria-hidden="true">▸</span><span class="tp-tag">Thought</span><span class="tp-summary-preview">${escapeHtml(preview)}</span>`;
+      const hm = /^(Thought for\s+\S+)(.*)$/i.exec(preview);
+      summary.innerHTML = hm
+        ? `<span class="tp-chevron" aria-hidden="true">▸</span><span class="tp-summary-preview"><span class="tp-thought-inline-head">${escapeHtml(hm[1])}</span>${escapeHtml(hm[2])}</span>`
+        : `<span class="tp-chevron" aria-hidden="true">▸</span><span class="tp-thought-inline-head">Thought</span><span class="tp-summary-preview">${escapeHtml(preview)}</span>`;
       const body = document.createElement('div');
       body.className = 'tp-thought-body';
       body.innerHTML = renderPrismSpansHtml(text, b.spans, b.ansiStyles);
@@ -3846,10 +4222,33 @@ function renderPrismBlocks(blocks, stats, surfaceKey) {
     }
 
     if (role === 'tool_call') {
-      const el = document.createElement('div');
-      el.className = 'tp-block tp-tool';
-      el.innerHTML = `<span class="tp-inline-dot" aria-hidden="true"></span><div class="tp-tool-body">${buildPrismMetaRowHtml(b, 'Tool', 'tp-tag-accent')}<div>${renderPrismSpansHtml(text, b.spans, b.ansiStyles)}</div></div>`;
-      frag.appendChild(el);
+      // Group consecutive tool calls (and interspersed `... N more actions ...` summaries) into one tight container
+      const groupRows = [renderPrismToolRowHtml(b)];
+      let j = i + 1;
+      while (j < visible.length) {
+        const nextBlock = visible[j];
+        const nextRole = effectiveRoles[j] || 'prose';
+        const nextText = typeof nextBlock?.text === 'string' ? nextBlock.text.trim() : '';
+        if (nextRole === 'tool_call') {
+          groupRows.push(renderPrismToolRowHtml(nextBlock));
+          j++;
+          continue;
+        }
+        if (
+          (nextRole === 'prose' || nextRole === 'log_entry') &&
+          TP_COLLAPSED_ACTIONS_RE.test(nextText)
+        ) {
+          groupRows.push(`<div class="tp-tool-summary-row">${escapeHtml(nextText)}</div>`);
+          j++;
+          continue;
+        }
+        break;
+      }
+      const groupEl = document.createElement('div');
+      groupEl.className = 'tp-block tp-tool-group';
+      groupEl.innerHTML = groupRows.join('');
+      frag.appendChild(groupEl);
+      i = j - 1;
       continue;
     }
 
@@ -4015,22 +4414,26 @@ function renderPrismBlocks(blocks, stats, surfaceKey) {
       continue;
     }
 
-    // Default: prose
+    // Default: prose or native v5 list_item
     const p = document.createElement('div');
     const listMatch = TP_PROSE_LIST_PARTS_RE.exec(text);
-    const indentLevel = indentLevels[i] || 0;
+    const nativeListLevel =
+      role === 'list_item' && typeof b.listItem?.level === 'number'
+        ? Math.min(3, Math.max(0, b.listItem.level))
+        : 0;
+    const indentLevel = Math.max(nativeListLevel, indentLevels[i] || 0);
     const metaHtml = buildPrismMetaRowHtml(b, null, '');
     if (listMatch) {
-      const marker = listMatch[2];
+      const marker = b.listItem?.marker || listMatch[2];
       const bodyText = listMatch[4];
       const markerStart = Array.from(listMatch[1]).length;
-      const markerEnd = markerStart + Array.from(marker).length;
+      const markerEnd = markerStart + Array.from(listMatch[2]).length;
       const bodyStart = markerEnd + Array.from(listMatch[3]).length;
       const totalLen = Array.from(text).length;
       const markerAnsi = slicePrismRuns(b.ansiStyles, markerStart, markerEnd);
       const bodySpans = slicePrismRuns(b.spans, bodyStart, totalLen);
       const bodyAnsi = slicePrismRuns(b.ansiStyles, bodyStart, totalLen);
-      const isNum = /^\d/.test(marker);
+      const isNum = b.listItem ? Boolean(b.listItem.ordered) : /^\d/.test(marker);
       const markerTone = markerAnsi.find((st) => st.tone && TP_ANSI_TONES.has(st.tone))?.tone;
       const markerCls = [
         'tp-list-marker',
@@ -4039,7 +4442,7 @@ function renderPrismBlocks(blocks, stats, surfaceKey) {
       ]
         .filter(Boolean)
         .join(' ');
-      p.className = 'tp-block tp-prose tp-prose-list-item';
+      p.className = b.isDim ? 'tp-block tp-prose tp-prose-list-item tp-is-dim' : 'tp-block tp-prose tp-prose-list-item';
       if (indentLevel > 0) {
         p.style.setProperty('--tp-indent-level', String(indentLevel));
       }
@@ -4050,6 +4453,9 @@ function renderPrismBlocks(blocks, stats, surfaceKey) {
     } else {
       const isHeading = isPrismSectionHeading(visible, i, false);
       p.className = isHeading ? 'tp-block tp-prose tp-prose-heading' : 'tp-block tp-prose';
+      if (b.isDim && !isHeading) {
+        p.classList.add('tp-is-dim');
+      }
       if (indentLevel > 0 && !isHeading) {
         p.style.setProperty('--tp-indent-level', String(indentLevel));
         p.classList.add('tp-prose-indented');
@@ -4064,7 +4470,7 @@ function renderPrismBlocks(blocks, stats, surfaceKey) {
     caption.className = 'tp-footer-caption';
     const ms = typeof stats.timingMs === 'number' ? `${Math.round(stats.timingMs)} ms` : '';
     const bits = [
-      `TermPrism ${stats.model || 'v4'}`,
+      `TermPrism ${stats.model || 'v5'}`,
       `${visible.length} ${visible.length === 1 ? 'block' : 'blocks'}`,
       stats.cacheHit ? 'cached' : ms,
     ].filter(Boolean);
@@ -4135,8 +4541,8 @@ async function requestPrismParseForCurrentSurface({ forceSetup = false } = {}) {
     }
 
     if (!status?.available) {
-      renderPrismLoading('Downloading TermPrism v4 (2.88 MB)…');
-      showToast('Downloading TermPrism v4 on your Mac…');
+      renderPrismLoading('Downloading TermPrism v5 (2.88 MB)…');
+      showToast('Downloading TermPrism v5 on your Mac…');
       const setupRes = await apiFetch('/api/termprism/setup', {
         method: 'POST',
         signal: ac.signal,
@@ -4146,7 +4552,7 @@ async function requestPrismParseForCurrentSurface({ forceSetup = false } = {}) {
       if (!setupRes?.available) {
         throw new Error(setupRes?.error || 'TermPrism assets could not be installed');
       }
-      showToast('TermPrism v4 ready');
+      showToast('TermPrism v5 ready');
     }
 
     if (
@@ -4251,12 +4657,24 @@ async function setRenderMode(nextMode) {
   if (cached && Array.isArray(cached.blocks) && cached.blocks.length > 0) {
     renderPrismBlocks(cached.blocks, cached.stats, cacheKey);
   } else {
-    renderPrismLoading('Structuring terminal with TermPrism v4…');
+    renderPrismLoading('Structuring terminal with TermPrism v5…');
   }
 
   if (appState.selectedSurface) {
-    void syncStreamSelection();
-    void requestPrismParseForCurrentSurface();
+    const sseLive =
+      Boolean(appState.eventSource) &&
+      appState.eventSource.readyState === EventSource.OPEN &&
+      Boolean(appState.sseClientId);
+    const prismReady = Boolean(appState.termprismStatus?.available);
+    if (sseLive && prismReady) {
+      // Live SSE fast-path: /api/events/select triggers bridge-side parse from cached snapshot (no screen upload)
+      appState.prismBusy = true;
+      syncRenderModeUI();
+      void syncStreamSelection();
+    } else {
+      void syncStreamSelection();
+      void requestPrismParseForCurrentSurface();
+    }
   }
 }
 
@@ -4393,11 +4811,19 @@ function clearSseWatchdogs() {
     clearTimeout(appState.sseLivenessTimer);
     appState.sseLivenessTimer = null;
   }
+  if (appState.quickResumeTimer) {
+    clearTimeout(appState.quickResumeTimer);
+    appState.quickResumeTimer = null;
+  }
 }
 
 function resetSseLivenessTimer(streamGen) {
   if (streamGen !== appState.sseGen || !appState.sseHeartbeatMs) return;
   connTelem.lastPingAt = Date.now();
+  if (appState.quickResumeTimer) {
+    clearTimeout(appState.quickResumeTimer);
+    appState.quickResumeTimer = null;
+  }
   if (appState.sseLivenessTimer) {
     clearTimeout(appState.sseLivenessTimer);
     appState.sseLivenessTimer = null;
@@ -4874,6 +5300,16 @@ function connectStream({ isRetry = false, reason = '' } = {}) {
     connTelem.lastReason = why;
     recordConnEvent('error', `${why} · readyState=${es.readyState}`, 'err');
     disconnectStream({ disarm: true });
+
+    // Fast path: on the first transient drop of an already-live stream, reconnect immediately
+    // without blocking on a separate /api/health round-trip + backoff sleep. If that immediate
+    // retry fails before `ready` (e.g. expired 401/403 session or offline Mac), probeAuth runs.
+    if (readyReceived && appState.reconnectAttempt === 0 && navigator.onLine && !document.hidden) {
+      appState.reconnectAttempt = 1;
+      connectStream({ isRetry: true, reason: `${why} — instant retry` });
+      return;
+    }
+
     void probeAuthOnStreamError(why);
   };
 }
@@ -4962,7 +5398,7 @@ function openSurface(workspaceRef, surfaceRef) {
     if (cachedPrism && Array.isArray(cachedPrism.blocks) && cachedPrism.blocks.length > 0) {
       renderPrismBlocks(cachedPrism.blocks, cachedPrism.stats, cacheKey);
     } else {
-      renderPrismLoading('Structuring terminal with TermPrism v4…');
+      renderPrismLoading('Structuring terminal with TermPrism v5…');
       if (cachedLines && cachedLines.length > 0) {
         void requestPrismParseForCurrentSurface();
       }
@@ -5266,9 +5702,17 @@ async function bootstrap() {
 
   // Handle one-scan QR pairing (?pair=...) and notification deep-links (?workspace=...&surface=...)
   const params = new URLSearchParams(window.location.search);
+  const hasCacheBust = params.has('_v');
   const pairCode = params.get('pair');
   const deepWorkspace = params.get('workspace');
   const deepSurface = params.get('surface');
+  if (hasCacheBust && !pairCode && !deepWorkspace && !deepSurface) {
+    try {
+      window.history.replaceState(null, '', window.location.pathname);
+    } catch {
+      // ignore
+    }
+  }
   if (deepWorkspace || deepSurface) {
     appState.pendingOpenTarget = {
       workspace: deepWorkspace || null,
@@ -6605,24 +7049,91 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-// Single visibility-aware SSE owner: disconnect and disarm immediately when hidden/pagehide
+function clearVisibilityGraceTimer() {
+  if (appState.visibilityHideTimer) {
+    clearTimeout(appState.visibilityHideTimer);
+    appState.visibilityHideTimer = null;
+  }
+}
+
+async function verifyQuickResumeLiveness(expectedGen) {
+  if (
+    expectedGen !== appState.sseGen ||
+    document.hidden ||
+    !appState.eventSource ||
+    appState.eventSource.readyState !== EventSource.OPEN ||
+    !appState.sseClientId
+  ) {
+    return;
+  }
+  const pingBaseline = connTelem.lastPingAt || 0;
+  try {
+    const res = await apiFetch('/api/events/select', {
+      method: 'POST',
+      body: JSON.stringify({
+        clientId: appState.sseClientId,
+        ping: true,
+      }),
+    });
+    if (expectedGen !== appState.sseGen || document.hidden) return;
+    if (!res?.pinged) return;
+    if ((connTelem.lastPingAt || 0) > pingBaseline) return;
+    if (appState.quickResumeTimer) {
+      clearTimeout(appState.quickResumeTimer);
+    }
+    appState.quickResumeTimer = setTimeout(() => {
+      appState.quickResumeTimer = null;
+      if (expectedGen !== appState.sseGen || document.hidden) return;
+      if ((connTelem.lastPingAt || 0) > pingBaseline) return;
+      recordConnEvent('stale', 'Quick-resume ping missed — reconnecting', 'warn');
+      connectStream({ isRetry: true, reason: 'resume ping timeout' });
+    }, QUICK_RESUME_LIVENESS_MS);
+  } catch {
+    if (expectedGen !== appState.sseGen || document.hidden) return;
+    connectStream({ isRetry: true, reason: 'resume ping failed' });
+  }
+}
+
+// Single visibility-aware SSE owner: use a short grace timer so brief iOS peeks
+// (Notification Center, Control Center, screenshots) don't tear down a healthy stream,
+// while longer backgrounding still disconnects cleanly and quick returns verify liveness.
 document.addEventListener('visibilitychange', () => {
   if (document.hidden || document.visibilityState !== 'visible') {
-    recordConnEvent('pause', 'Tab backgrounded — closing stream');
-    disconnectStream({ disarm: true });
-    if (els.authOverlay.classList.contains('hidden') && els.forbiddenBanner.classList.contains('hidden')) {
-      setConnPhase('paused');
-      setConnection('idle', 'Paused');
+    if (!appState.hiddenSinceAt) {
+      appState.hiddenSinceAt = Date.now();
     }
+    clearVisibilityGraceTimer();
+    appState.visibilityHideTimer = setTimeout(() => {
+      appState.visibilityHideTimer = null;
+      if (!document.hidden && document.visibilityState === 'visible') return;
+      recordConnEvent('pause', 'Tab backgrounded — closing stream');
+      disconnectStream({ disarm: true });
+      if (els.authOverlay.classList.contains('hidden') && els.forbiddenBanner.classList.contains('hidden')) {
+        setConnPhase('paused');
+        setConnection('idle', 'Paused');
+      }
+    }, VISIBILITY_DISCONNECT_GRACE_MS);
     return;
   }
 
+  clearVisibilityGraceTimer();
+  const hiddenMs = appState.hiddenSinceAt ? Date.now() - appState.hiddenSinceAt : 0;
+  appState.hiddenSinceAt = null;
+
   if (
-    els.authOverlay.classList.contains('hidden') &&
-    els.forbiddenBanner.classList.contains('hidden') &&
-    !appState.eventSource
+    !els.authOverlay.classList.contains('hidden') ||
+    !els.forbiddenBanner.classList.contains('hidden')
   ) {
+    return;
+  }
+
+  if (!appState.eventSource || appState.eventSource.readyState === EventSource.CLOSED) {
     connectStream({ reason: 'app resumed' });
+    return;
+  }
+
+  if (hiddenMs >= 400 && appState.eventSource.readyState === EventSource.OPEN && appState.sseClientId) {
+    void verifyQuickResumeLiveness(appState.sseGen);
   }
 });
 
@@ -6645,6 +7156,7 @@ window.addEventListener('offline', () => {
 });
 
 window.addEventListener('pagehide', () => {
+  clearVisibilityGraceTimer();
   disconnectStream({ disarm: true });
   syncConnTelemTicker();
 });
