@@ -1,6 +1,6 @@
 const $ = (id) => document.getElementById(id);
 
-const UI_VERSION = 'v34';
+const UI_VERSION = 'v35';
 const VALID_THEMES = ['light', 'dark'];
 const VALID_RENDER_MODES = ['classic', 'prism'];
 const THEME_COLORS = {
@@ -27,6 +27,7 @@ const HEALTH_PROBE_TIMEOUT_MS = 8000;
 const SELECT_REQUEST_TIMEOUT_MS = 8000;
 const VISIBILITY_DISCONNECT_GRACE_MS = 4000;
 const QUICK_RESUME_LIVENESS_MS = 2500;
+const SELECT_SSE_VERIFY_MS = 2500;
 
 const TERMINAL_LOADING_QUIPS = [
   'Tuning into the PTY…',
@@ -62,6 +63,7 @@ const appState = {
   visibilityHideTimer: null,
   hiddenSinceAt: null,
   quickResumeTimer: null,
+  selectSseVerifyTimer: null,
   reconnectAttempt: 0,
   bridgeVersion: null,
   bridgeVersionObserved: false,
@@ -2924,7 +2926,7 @@ function showTerminalLoading(contextLabel) {
     }, 160);
   }, 1550);
 
-  // Safety retry if initial SSE screen push was dropped or delayed
+  // Safety retry if initial screen push was dropped or delayed (e.g. half-open SSE pipe)
   const targetGen = appState.selectionGen;
   const targetSurface = appState.selectedSurface;
   appState.screenLoadRetryTimer = setTimeout(() => {
@@ -2938,16 +2940,17 @@ function showTerminalLoading(contextLabel) {
     ) {
       return;
     }
+    // Always fetch directly over HTTP so the terminal renders even if SSE is stalled
+    void fetchScreenOnce();
     if (
       appState.eventSource &&
       appState.eventSource.readyState === EventSource.OPEN &&
       appState.sseClientId
     ) {
-      void syncStreamSelection();
-    } else {
-      void fetchScreenOnce();
+      // Probe SSE liveness so a half-open pipe reconnects in ~2.5s instead of waiting 38s
+      void verifyQuickResumeLiveness(appState.sseGen);
     }
-  }, 3200);
+  }, 2200);
 }
 
 function cacheSurfaceLines(surfaceKey, lines) {
@@ -4050,8 +4053,24 @@ function renderPrismBlocks(blocks, stats, surfaceKey) {
   }
 
   if (visible.length === 0) {
-    els.prismOutput.innerHTML = `<div class="tp-state-card"><span class="muted">Waiting for terminal output…</span></div>`;
-    return;
+    // On a fresh 1-line terminal (e.g. newly launched agy), never hide real content behind a
+    // generic placeholder just because the lone line classified as chrome or a docked footer.
+    for (let i = 0; i < list.length; i++) {
+      const b = list[i];
+      if (!b || b.role === 'blank') continue;
+      const trimmed = typeof b.text === 'string' ? b.text.trim() : '';
+      if (!trimmed || /^[─━═┄┈\-_=·•\s]+$/.test(trimmed)) continue;
+      visible.push(b);
+    }
+    if (visible.length === 0) {
+      const rawFallback = typeof appState.screenText === 'string' ? appState.screenText.trim() : '';
+      if (rawFallback) {
+        visible.push({ role: 'prose', text: rawFallback });
+      } else {
+        els.prismOutput.innerHTML = `<div class="tp-state-card"><span class="muted">Waiting for terminal output…</span></div>`;
+        return;
+      }
+    }
   }
 
   const effectiveRoles = resolvePrismEffectiveRoles(visible);
@@ -4496,7 +4515,10 @@ function renderPrismFrame(payload) {
   if (
     typeof payload.rev === 'number' &&
     appState.lastPrismSurface === payload.surfaceRef &&
-    payload.rev < appState.lastPrismRev
+    (payload.rev < appState.lastPrismRev ||
+      (payload.rev === appState.lastPrismRev &&
+        appState.lastPrismHash === (payload.hash || null) &&
+        !appState.prismShowingPlaceholder))
   ) {
     return;
   }
@@ -4687,10 +4709,19 @@ function renderScreen(screen) {
     return;
   }
   handleBridgeEpoch(screen.epoch);
-  if (typeof screen.rev === 'number' && screen.rev < appState.lastScreenRev) return;
-  if (typeof screen.rev === 'number') appState.lastScreenRev = screen.rev;
-
   const confirmKey = getCanonicalSurfaceKey(screen.surfaceRef, appState.selectedWorkspace);
+  if (typeof screen.rev === 'number') {
+    if (screen.rev < appState.lastScreenRev) return;
+    if (
+      screen.rev === appState.lastScreenRev &&
+      appState.screenConfirmedFor === confirmKey &&
+      !appState.terminalShowingPlaceholder
+    ) {
+      return;
+    }
+    appState.lastScreenRev = screen.rev;
+  }
+
   const wasConfirmed = Boolean(confirmKey) && appState.screenConfirmedFor === confirmKey;
   appState.consecutiveScreenErrors = 0;
   appState.screenConfirmedFor = confirmKey;
@@ -4815,6 +4846,10 @@ function clearSseWatchdogs() {
     clearTimeout(appState.quickResumeTimer);
     appState.quickResumeTimer = null;
   }
+  if (appState.selectSseVerifyTimer) {
+    clearTimeout(appState.selectSseVerifyTimer);
+    appState.selectSseVerifyTimer = null;
+  }
 }
 
 function resetSseLivenessTimer(streamGen) {
@@ -4823,6 +4858,10 @@ function resetSseLivenessTimer(streamGen) {
   if (appState.quickResumeTimer) {
     clearTimeout(appState.quickResumeTimer);
     appState.quickResumeTimer = null;
+  }
+  if (appState.selectSseVerifyTimer) {
+    clearTimeout(appState.selectSseVerifyTimer);
+    appState.selectSseVerifyTimer = null;
   }
   if (appState.sseLivenessTimer) {
     clearTimeout(appState.sseLivenessTimer);
@@ -4996,6 +5035,9 @@ async function syncStreamSelection() {
   const ac = new AbortController();
   appState.selectAbortController = ac;
   const targetGen = appState.selectionGen;
+  const targetSurface = appState.selectedSurface;
+  const streamGen = appState.sseGen;
+  const ssePingBaseline = connTelem.lastPingAt || 0;
   let timedOut = false;
   const selectTimer = setTimeout(() => {
     timedOut = true;
@@ -5009,7 +5051,7 @@ async function syncStreamSelection() {
       body: JSON.stringify({
         clientId: appState.sseClientId,
         workspace: appState.selectedWorkspace,
-        surface: appState.selectedSurface,
+        surface: targetSurface,
         lines: 200,
         prism: appState.renderMode === 'prism',
         selectionGen: targetGen,
@@ -5017,6 +5059,41 @@ async function syncStreamSelection() {
     });
     if (res?.bridgeEpoch) {
       handleBridgeEpoch(res.bridgeEpoch);
+    }
+    if (targetGen === appState.selectionGen && targetSurface && targetSurface === appState.selectedSurface) {
+      if (res?.screen) {
+        renderScreen(res.screen);
+      }
+      if (res?.prismFrame) {
+        renderPrismFrame(res.prismFrame);
+      }
+      if (res?.screenError && appState.terminalShowingPlaceholder) {
+        const subEl = els.terminalOutput.querySelector('.term-loading-sub');
+        if (subEl) {
+          const isRateLimit = /rate[\s_-]?limit/i.test(res.screenError);
+          subEl.textContent = isRateLimit
+            ? 'Waiting for cmux rate limit… retrying'
+            : `Retrying… (${res.screenError})`;
+        }
+      }
+      // Verify the live SSE socket actually delivers the matching push; if the pipe went
+      // half-open over Tailscale/DERP, recycle it in 2.5s instead of waiting 38s.
+      if (
+        streamGen === appState.sseGen &&
+        !document.hidden &&
+        (connTelem.lastPingAt || 0) <= ssePingBaseline
+      ) {
+        if (appState.selectSseVerifyTimer) {
+          clearTimeout(appState.selectSseVerifyTimer);
+        }
+        appState.selectSseVerifyTimer = setTimeout(() => {
+          appState.selectSseVerifyTimer = null;
+          if (streamGen !== appState.sseGen || document.hidden) return;
+          if ((connTelem.lastPingAt || 0) > ssePingBaseline) return;
+          recordConnEvent('stale', 'SSE silent after select — reconnecting', 'warn');
+          connectStream({ isRetry: true, reason: 'SSE silent after select' });
+        }, SELECT_SSE_VERIFY_MS);
+      }
     }
   } catch (err) {
     if (err && err.name === 'AbortError' && !timedOut) return;
@@ -5317,7 +5394,6 @@ function connectStream({ isRetry = false, reason = '' } = {}) {
 async function fetchScreenOnce() {
   if (!appState.selectedSurface) return;
   const gen = appState.selectionGen;
-  const streamGen = appState.sseGen;
   const epoch = appState.bridgeEpoch;
   const targetSurface = appState.selectedSurface;
   const params = new URLSearchParams({ surface: targetSurface, lines: '200', brief: '0' });
@@ -5328,10 +5404,7 @@ async function fetchScreenOnce() {
     if (
       document.hidden ||
       gen !== appState.selectionGen ||
-      streamGen !== appState.sseGen ||
       targetSurface !== appState.selectedSurface ||
-      !appState.eventSource ||
-      appState.eventSource.readyState !== EventSource.OPEN ||
       (epoch && appState.bridgeEpoch && epoch !== appState.bridgeEpoch) ||
       (screen?.epoch && appState.bridgeEpoch && screen.epoch !== appState.bridgeEpoch)
     ) {
@@ -5342,7 +5415,7 @@ async function fetchScreenOnce() {
       void requestPrismParseForCurrentSurface();
     }
   } catch (err) {
-    if (gen !== appState.selectionGen || streamGen !== appState.sseGen) return;
+    if (gen !== appState.selectionGen) return;
     showToast(err.message);
   }
 }

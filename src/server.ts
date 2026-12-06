@@ -72,6 +72,9 @@ const MAX_SSE_BUFFER_BYTES = 1024 * 1024;
 const MAX_SSE_STALL_MS = 10_000;
 const IDLE_POLLS_BEFORE_BACKOFF = 8;
 const ACTIVE_STREAM_PROBE_YIELD_MS = 2000;
+const INTERACTIVE_SELECT_PROBE_YIELD_MS = 2500;
+const SELECT_INLINE_SCREEN_WAIT_MS = 1200;
+const SELECT_INLINE_PRISM_WAIT_MS = 350;
 const PRISM_STREAM_MIN_INTERVAL_MS = 450;
 const SHUTDOWN_DEADLINE_MS = 2000;
 const SURFACE_PROBE_TTL_MS = 8000;
@@ -1014,6 +1017,14 @@ export function createBridgeServer(
 
   let backgroundProbeRunning = false;
   let probeRateLimitPauseUntil = 0;
+  let interactiveSelectYieldUntil = 0;
+
+  function markInteractiveSelectActivity(): void {
+    interactiveSelectYieldUntil = Math.max(
+      interactiveSelectYieldUntil,
+      Date.now() + INTERACTIVE_SELECT_PROBE_YIELD_MS
+    );
+  }
 
   function isRateLimitError(err: unknown): boolean {
     if (err instanceof CmuxSocketRateLimitError) return true;
@@ -1023,7 +1034,8 @@ export function createBridgeServer(
 
   async function runSurfaceProbes(
     targets: Array<{ workspaceRef: string; surfaceRef: string }>,
-    pacingMs = 0
+    pacingMs = 0,
+    yieldToInteractive = false
   ): Promise<boolean> {
     let anyChanged = false;
     let idx = 0;
@@ -1032,6 +1044,7 @@ export function createBridgeServer(
     await Promise.all(
       Array.from({ length: workerCount }, async () => {
         while (idx < targets.length && !shuttingDown && !rateLimited) {
+          if (yieldToInteractive && Date.now() < interactiveSelectYieldUntil) break;
           const target = targets[idx++];
           if (idx > 1 && pacingMs > 0) {
             await new Promise<void>((resolve) => {
@@ -1039,6 +1052,7 @@ export function createBridgeServer(
               t.unref?.();
             });
             if (shuttingDown || rateLimited) break;
+            if (yieldToInteractive && Date.now() < interactiveSelectYieldUntil) break;
           }
           metrics.backgroundProbes += 1;
           try {
@@ -1088,7 +1102,9 @@ export function createBridgeServer(
     );
     const probesPaused =
       !opts.awaitProbes &&
-      (now < probeRateLimitPauseUntil || (!opts.force && hasActivelyStreamingWatcher));
+      (now < probeRateLimitPauseUntil ||
+        now < interactiveSelectYieldUntil ||
+        (!opts.force && hasActivelyStreamingWatcher));
 
     for (const ws of rawSnap.workspaces) {
       for (const surf of ws.surfaces) {
@@ -1132,7 +1148,7 @@ export function createBridgeServer(
       if (!backgroundProbeRunning && !shuttingDown) {
         backgroundProbeRunning = true;
         const pacingMs = config.mockMode ? 0 : SURFACE_PROBE_SPACING_MS;
-        void runSurfaceProbes(toProbe, pacingMs)
+        void runSurfaceProbes(toProbe, pacingMs, true)
           .then((anyChanged) => {
             if (shuttingDown || !cachedState) return;
             const prevRev = cachedState.revision;
@@ -1575,9 +1591,9 @@ export function createBridgeServer(
     rawScreen: ScreenSnapshot,
     rev: number,
     force = false
-  ): void {
-    if (shuttingDown || !sub.wantPrism || !sseClients.has(sub.id)) return;
-    if (!termprism.getStatus().available) return;
+  ): Promise<Record<string, unknown> | null> {
+    if (shuttingDown || !sub.wantPrism || !sseClients.has(sub.id)) return Promise.resolve(null);
+    if (!termprism.getStatus().available) return Promise.resolve(null);
     const targetPaneWidth = rawScreen.paneWidth ?? null;
     if (
       !force &&
@@ -1585,14 +1601,14 @@ export function createBridgeServer(
       sub.lastPrismHash === rawScreen.hash &&
       sub.lastPrismPaneWidth === targetPaneWidth
     ) {
-      return;
+      return Promise.resolve(null);
     }
 
     const targetGen = sub.selectionGen;
     const targetSurface = rawScreen.surfaceRef;
     const targetHash = rawScreen.hash;
 
-    void termprism
+    return termprism
       .parseSurface(targetSurface, rawScreen.text, {
         hash: targetHash,
         paneWidth: targetPaneWidth,
@@ -1605,12 +1621,15 @@ export function createBridgeServer(
           sub.selectionGen !== targetGen ||
           sub.surface !== targetSurface
         ) {
-          return;
+          return null;
         }
         const effectiveHash = parsed.hash || targetHash;
         const resolvedPaneWidth = parsed.stats.paneWidth ?? targetPaneWidth;
-        if (sub.lastScreenHash && sub.lastScreenHash !== effectiveHash) {
-          return;
+        const hasRenderedPrismForSurface = sub.lastPrismSurface === targetSurface;
+        // Only drop stale frames once the client already has an initial Prism frame for this surface.
+        // Never drop the very first frame for a newly opened surface just because a spinner/cursor ticked.
+        if (hasRenderedPrismForSurface && sub.lastScreenHash && sub.lastScreenHash !== effectiveHash) {
+          return null;
         }
         if (
           !force &&
@@ -1618,14 +1637,16 @@ export function createBridgeServer(
           sub.lastPrismHash === effectiveHash &&
           sub.lastPrismPaneWidth === resolvedPaneWidth
         ) {
-          return;
+          return null;
         }
         sub.lastPrismSurface = targetSurface;
         sub.lastPrismHash = effectiveHash;
         sub.lastPrismPaneWidth = resolvedPaneWidth;
         sub.lastPrismRev = rev;
-        sub.lastPrismSentAt = Date.now();
-        const frame = formatSseFrame('prism', {
+        // If a newer screen hash already arrived while this initial parse ran, don't throttle the catch-up frame.
+        sub.lastPrismSentAt =
+          sub.lastScreenHash && sub.lastScreenHash !== effectiveHash ? 0 : Date.now();
+        const payload: Record<string, unknown> = {
           surfaceRef: targetSurface,
           hash: effectiveHash,
           paneWidth: resolvedPaneWidth,
@@ -1636,8 +1657,10 @@ export function createBridgeServer(
           blocks: parsed.blocks,
           ...(parsed.hud ? { hud: parsed.hud } : {}),
           stats: parsed.stats,
-        });
+        };
+        const frame = formatSseFrame('prism', payload);
         writeRawSse(sub, frame, 'prism');
+        return payload;
       })
       .catch((err) => {
         if (
@@ -1647,7 +1670,7 @@ export function createBridgeServer(
           sub.selectionGen !== targetGen ||
           sub.surface !== targetSurface
         ) {
-          return;
+          return null;
         }
         writeRawSse(
           sub,
@@ -1661,6 +1684,7 @@ export function createBridgeServer(
           }),
           'prism'
         );
+        return null;
       });
   }
 
@@ -1669,9 +1693,9 @@ export function createBridgeServer(
     rawScreen: ScreenSnapshot,
     rev: number,
     force = false
-  ): void {
-    if (shuttingDown || !sub.wantPrism || !sseClients.has(sub.id)) return;
-    if (!termprism.getStatus().available) return;
+  ): Promise<Record<string, unknown> | null> | undefined {
+    if (shuttingDown || !sub.wantPrism || !sseClients.has(sub.id)) return undefined;
+    if (!termprism.getStatus().available) return undefined;
     const targetPaneWidth = rawScreen.paneWidth ?? null;
     if (
       !force &&
@@ -1679,7 +1703,7 @@ export function createBridgeServer(
       sub.lastPrismHash === rawScreen.hash &&
       sub.lastPrismPaneWidth === targetPaneWidth
     ) {
-      return;
+      return undefined;
     }
 
     const sameSurfaceAndWidth =
@@ -1690,8 +1714,7 @@ export function createBridgeServer(
     // Immediate delivery on first render, explicit force, surface switch, or geometry change
     if (force || !sameSurfaceAndWidth || elapsedSinceLast >= PRISM_STREAM_MIN_INTERVAL_MS) {
       clearSubscriberPrismTimer(sub);
-      executePrismDelivery(sub, rawScreen, rev, force);
-      return;
+      return executePrismDelivery(sub, rawScreen, rev, force);
     }
 
     // Rapid consecutive streaming updates on the same surface: coalesce onto a single trailing timer
@@ -1703,18 +1726,19 @@ export function createBridgeServer(
         const pending = sub.pendingPrismInput;
         sub.pendingPrismInput = undefined;
         if (pending) {
-          executePrismDelivery(sub, pending.rawScreen, pending.rev, pending.force);
+          void executePrismDelivery(sub, pending.rawScreen, pending.rev, pending.force);
         }
       }, waitMs);
       sub.prismTimer.unref?.();
     }
+    return undefined;
   }
 
   function deliverScreenToSubscriber(
     sub: SseClient,
     readResult: ScreenReadResult,
     forceFull = false
-  ): void {
+  ): { screen: ScreenSnapshot; prismPromise?: Promise<Record<string, unknown> | null> } | undefined {
     const { rev, rawScreen, linesArr } = readResult;
     const pendingError = sub.pendingScreen?.kind === 'error';
     const effectiveSurface =
@@ -1724,7 +1748,7 @@ export function createBridgeServer(
     const effectiveRev =
       sub.pendingScreen?.kind === 'screen' ? sub.pendingScreen.meta.rev : sub.lastScreenRev;
 
-    if (!forceFull && !pendingError && rev < effectiveRev) return;
+    if (!forceFull && !pendingError && rev < effectiveRev) return undefined;
     if (
       !forceFull &&
       !pendingError &&
@@ -1738,7 +1762,7 @@ export function createBridgeServer(
       ) {
         deliverPrismToSubscriber(sub, rawScreen, rev, false);
       }
-      return;
+      return undefined;
     }
 
     const basePayload: ScreenSnapshot = {
@@ -1762,10 +1786,10 @@ export function createBridgeServer(
           lines: linesArr,
         },
       };
-      if (sub.wantPrism) {
-        deliverPrismToSubscriber(sub, rawScreen, rev, forceFull);
-      }
-      return;
+      const prismPromise = sub.wantPrism
+        ? deliverPrismToSubscriber(sub, rawScreen, rev, forceFull)
+        : undefined;
+      return { screen: basePayload, prismPromise };
     }
 
     const canDelta =
@@ -1794,10 +1818,10 @@ export function createBridgeServer(
         metrics.screenDeltasSent += 1;
         metrics.screenBytesSent += Buffer.byteLength(frame, 'utf8');
         writeRawSse(sub, frame, 'screen');
-        if (sub.wantPrism) {
-          deliverPrismToSubscriber(sub, rawScreen, rev, false);
-        }
-        return;
+        const prismPromise = sub.wantPrism
+          ? deliverPrismToSubscriber(sub, rawScreen, rev, false)
+          : undefined;
+        return { screen: basePayload, prismPromise };
       }
     }
 
@@ -1809,9 +1833,10 @@ export function createBridgeServer(
     metrics.screenFullSent += 1;
     metrics.screenBytesSent += Buffer.byteLength(frame, 'utf8');
     writeRawSse(sub, frame, 'screen');
-    if (sub.wantPrism) {
-      deliverPrismToSubscriber(sub, rawScreen, rev, forceFull);
-    }
+    const prismPromise = sub.wantPrism
+      ? deliverPrismToSubscriber(sub, rawScreen, rev, forceFull)
+      : undefined;
+    return { screen: basePayload, prismPromise };
   }
 
   async function readScreenSingleFlight(
@@ -2594,6 +2619,7 @@ export function createBridgeServer(
         writeRawSse(sub, formatSseFrame('state', initialState), 'state');
 
         if (surface) {
+          markInteractiveSelectActivity();
           const st = getOrCreateWatcher(workspace, surface, lines);
           st.unchangedCount = 0;
           const targetGen = selectionGen;
@@ -2694,13 +2720,31 @@ export function createBridgeServer(
         if (sameTarget && typeof body.prism === 'boolean' && nextPrism !== sub.wantPrism) {
           sub.wantPrism = nextPrism;
           sub.selectionGen = nextGen;
+          let inlinePrism: Record<string, unknown> | undefined;
           if (!nextPrism) {
             clearSubscriberPrismTimer(sub);
             sub.pendingPrismFrame = undefined;
           } else if (nextSurface) {
             const st = screenStates.get(getScreenKey(nextWorkspace, nextSurface, nextLines));
             if (st?.lastSnapshot) {
-              deliverPrismToSubscriber(sub, st.lastSnapshot, st.lastRev, true);
+              const prismPromise = deliverPrismToSubscriber(sub, st.lastSnapshot, st.lastRev, true);
+              if (prismPromise) {
+                let timer: NodeJS.Timeout | null = null;
+                try {
+                  const result = await Promise.race([
+                    prismPromise,
+                    new Promise<null>((resolve) => {
+                      timer = setTimeout(() => resolve(null), SELECT_INLINE_PRISM_WAIT_MS);
+                      timer.unref?.();
+                    }),
+                  ]);
+                  if (result && sub.selectionGen === nextGen && sub.surface === nextSurface) {
+                    inlinePrism = result;
+                  }
+                } finally {
+                  if (timer) clearTimeout(timer);
+                }
+              }
             }
           }
           sendJson(res, 200, {
@@ -2708,6 +2752,7 @@ export function createBridgeServer(
             bridgeEpoch,
             selectionGen: nextGen,
             prism: sub.wantPrism,
+            ...(inlinePrism ? { prismFrame: inlinePrism } : {}),
           });
           return;
         }
@@ -2736,7 +2781,12 @@ export function createBridgeServer(
 
         pruneUnusedWatchers();
 
+        let inlineScreen: ScreenSnapshot | undefined;
+        let inlinePrism: Record<string, unknown> | undefined;
+        let inlineScreenError: string | undefined;
+
         if (nextSurface) {
+          markInteractiveSelectActivity();
           const st = getOrCreateWatcher(nextWorkspace, nextSurface, nextLines);
           st.unchangedCount = 0;
           const targetGen = nextGen;
@@ -2746,16 +2796,18 @@ export function createBridgeServer(
             sub.surface === nextSurface &&
             sub.workspace === nextWorkspace &&
             sub.lines === nextLines;
-          void readScreenSingleFlight(nextWorkspace, nextSurface, nextLines, {
+          const deliveryTask = readScreenSingleFlight(nextWorkspace, nextSurface, nextLines, {
             priority: 'interactive',
           })
             .then((readResult) => {
-              if (!matchesTarget()) return;
-              deliverScreenToSubscriber(sub, readResult, true);
+              if (!matchesTarget()) return null;
+              const delivered = deliverScreenToSubscriber(sub, readResult, true);
               scheduleWatcherDeadline(st, config.screenPollMs);
+              return delivered ? { ok: true as const, ...delivered } : null;
             })
             .catch((err) => {
-              if (!matchesTarget()) return;
+              if (!matchesTarget()) return null;
+              const message = err instanceof Error ? err.message : String(err);
               deliverScreenErrorToSubscriber(
                 sub,
                 nextSurface,
@@ -2763,20 +2815,63 @@ export function createBridgeServer(
                   surfaceRef: nextSurface,
                   epoch: bridgeEpoch,
                   selectionGen: targetGen,
-                  error: err instanceof Error ? err.message : String(err),
+                  error: message,
                 })
               );
               const retryMs = isRateLimitError(err)
                 ? SCREEN_RATE_LIMIT_RETRY_MS
                 : config.screenIdlePollMs;
               scheduleWatcherDeadline(st, retryMs);
+              return { ok: false as const, error: message };
             });
+
+          // Race initial screen capture inline so the client can render immediately from the POST
+          // response even if the long-lived SSE pipe is half-open/stalled over a flaky relay.
+          let screenTimer: NodeJS.Timeout | null = null;
+          try {
+            const outcome = await Promise.race([
+              deliveryTask,
+              new Promise<null>((resolve) => {
+                screenTimer = setTimeout(() => resolve(null), SELECT_INLINE_SCREEN_WAIT_MS);
+                screenTimer.unref?.();
+              }),
+            ]);
+            if (outcome && matchesTarget()) {
+              if (outcome.ok) {
+                inlineScreen = outcome.screen;
+                if (outcome.prismPromise) {
+                  let prismTimer: NodeJS.Timeout | null = null;
+                  try {
+                    const parsed = await Promise.race([
+                      outcome.prismPromise,
+                      new Promise<null>((resolve) => {
+                        prismTimer = setTimeout(() => resolve(null), SELECT_INLINE_PRISM_WAIT_MS);
+                        prismTimer.unref?.();
+                      }),
+                    ]);
+                    if (parsed && matchesTarget()) {
+                      inlinePrism = parsed;
+                    }
+                  } finally {
+                    if (prismTimer) clearTimeout(prismTimer);
+                  }
+                }
+              } else {
+                inlineScreenError = outcome.error;
+              }
+            }
+          } finally {
+            if (screenTimer) clearTimeout(screenTimer);
+          }
         }
 
         sendJson(res, 200, {
           ok: true,
           bridgeEpoch,
           selectionGen: nextGen,
+          ...(inlineScreen ? { screen: inlineScreen } : {}),
+          ...(inlinePrism ? { prismFrame: inlinePrism } : {}),
+          ...(inlineScreenError ? { screenError: inlineScreenError } : {}),
         });
         return;
       }

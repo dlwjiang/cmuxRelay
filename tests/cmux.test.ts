@@ -267,3 +267,51 @@ test('RealCmuxClient startEventStream survives missing binary cleanly and stops 
   await client.dispose();
   assert.ok(true);
 });
+
+test('RealCmuxClient backs off pane.list after errors and empty misses to avoid doubling RPC pressure', async () => {
+  const config = loadConfig({
+    CMUX_BIN: '/nonexistent/path/to/cmux-binary',
+    MOCK_MODE: '0',
+    BRIDGE_TOKEN: 'test-token',
+  });
+  const client = new RealCmuxClient(config);
+  let paneListCalls = 0;
+  let paneListBehavior: 'error' | 'empty' = 'error';
+
+  const internal = client as unknown as {
+    trySocketRead: (
+      method: string,
+      params: Record<string, unknown>,
+      timeoutMs: number,
+      priority: string
+    ) => Promise<{ ok: true; result: unknown } | { ok: false; unsupported?: boolean }>;
+  };
+  internal.trySocketRead = async (method) => {
+    if (method === 'pane.list') {
+      paneListCalls += 1;
+      if (paneListBehavior === 'error') {
+        throw new Error('rate limit exceeded');
+      }
+      return { ok: true, result: { panes: [] } };
+    }
+    if (method === 'surface.read_text') {
+      return { ok: true, result: { text: 'agy > ' } };
+    }
+    return { ok: false };
+  };
+
+  try {
+    // 1. After a pane.list error, immediate follow-up readScreen should NOT re-query pane.list
+    await client.readScreen({ workspace: 'workspace:1', surface: 'surface:1', lines: 200 });
+    await client.readScreen({ workspace: 'workspace:1', surface: 'surface:1', lines: 200 });
+    assert.equal(paneListCalls, 1, 'Expected pane.list error backoff to prevent repeated lookups');
+
+    // 2. After an empty pane.list response (miss), immediate follow-up readScreen should NOT re-query pane.list
+    paneListBehavior = 'empty';
+    await client.readScreen({ workspace: 'workspace:2', surface: 'surface:2', lines: 200 });
+    await client.readScreen({ workspace: 'workspace:2', surface: 'surface:2', lines: 200 });
+    assert.equal(paneListCalls, 2, 'Expected pane.list miss TTL to prevent repeated lookups');
+  } finally {
+    await client.dispose();
+  }
+});

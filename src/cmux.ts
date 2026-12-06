@@ -40,6 +40,8 @@ const HEALTH_CACHE_TTL_MS = 10_000;
 const SIDEBAR_CACHE_TTL_MS = 60_000;
 const GEOMETRY_CACHE_TTL_MS = 15_000;
 const GEOMETRY_POLL_TTL_MS = 4_000;
+const GEOMETRY_MISS_TTL_MS = 4_000;
+const GEOMETRY_ERROR_BACKOFF_MS = 5_000;
 const SOCKET_RETRY_BACKOFF_MS = 15_000;
 const SIDEBAR_CONCURRENCY = 4;
 const DEFAULT_MAX_STDOUT_BYTES = 256 * 1024;
@@ -730,7 +732,7 @@ export class RealCmuxClient implements CmuxClient {
   private readonly surfaceGeometryCache = new Map<string, SurfaceGeometry & { fetchedAt: number }>();
   private readonly workspaceGeometryFetched = new Map<
     string,
-    { fetchedAt: number; fetchedGen: number; unsupported?: boolean }
+    { fetchedAt: number; fetchedGen: number; unsupported?: boolean; retryAfter?: number }
   >();
   private readonly workspaceGeometryDirtyGen = new Map<string, number>();
   private readonly workspaceGeometryInFlight = new Map<string, Promise<void>>();
@@ -1696,7 +1698,14 @@ export class RealCmuxClient implements CmuxClient {
         this.workspaceGeometryFetched.set(wsKey, { fetchedAt: now, fetchedGen: requiredGen });
       } catch (err) {
         if (err instanceof CmuxSocketAuthError) throw err;
-        // Best-effort: never fail readScreen if pane geometry lookup is unavailable
+        // Back off briefly after pane.list rate-limit/transient failures so interactive reads
+        // don't immediately double socket RPC traffic on the next 350ms poll.
+        const now = Date.now();
+        this.workspaceGeometryFetched.set(wsKey, {
+          fetchedAt: now,
+          fetchedGen: requiredGen,
+          retryAfter: now + GEOMETRY_ERROR_BACKOFF_MS,
+        });
       }
     })().finally(() => {
       if (this.workspaceGeometryInFlight.get(wsKey) === task) {
@@ -1737,17 +1746,27 @@ export class RealCmuxClient implements CmuxClient {
       this.workspaceGeometryDirtyGen.get(wsKey) ?? 0
     );
     const fetched = this.workspaceGeometryFetched.get(wsKey);
+    const now = Date.now();
+    if (fetched?.retryAfter && now < fetched.retryAfter) {
+      return lookupCached();
+    }
+    const cachedGeom = lookupCached();
     const ttlMs = this.eventStreamActive ? GEOMETRY_CACHE_TTL_MS : GEOMETRY_POLL_TTL_MS;
     const isFresh =
       fetched !== undefined &&
+      !fetched.retryAfter &&
       fetched.fetchedGen >= requiredGen &&
-      Date.now() - fetched.fetchedAt < ttlMs &&
-      (fetched.unsupported === true || lookupCached() !== undefined);
+      (fetched.unsupported === true
+        ? now - fetched.fetchedAt < ttlMs
+        : cachedGeom !== undefined
+          ? now - fetched.fetchedAt < ttlMs
+          : now - fetched.fetchedAt < GEOMETRY_MISS_TTL_MS);
 
     if (!isFresh) {
       await this.refreshWorkspaceGeometry(wsKey, targetWorkspace, priority);
+      return lookupCached();
     }
-    return lookupCached();
+    return cachedGeom;
   }
 
   async readScreen(params: ReadScreenOptions): Promise<ScreenSnapshot> {

@@ -1070,3 +1070,103 @@ test('direct loopback management Bearer works on /api/health and /api/caffeinate
     await bridge.stop();
   }
 });
+
+test('POST /api/events/select returns initial screen inline (bypassing stalled SSE) and surfaces screenError inline on rate limit', async () => {
+  const mock = new MockCmuxClient();
+  let failMode = false;
+  const origRead = mock.readScreen.bind(mock);
+  mock.readScreen = async (params) => {
+    if (failMode) {
+      throw new Error('cmux rate limit exceeded');
+    }
+    if (params.surface === 'surface:1') {
+      const text = 'agy ready > ';
+      return {
+        workspaceRef: params.workspace,
+        surfaceRef: 'surface:1',
+        text,
+        lines: params.lines ?? 200,
+        truncated: false,
+        fetchedAt: new Date().toISOString(),
+        hash: hashText(text),
+      };
+    }
+    return origRead(params);
+  };
+
+  const config = loadConfig({
+    MOCK_MODE: '1',
+    BRIDGE_TOKEN: 'inline-select-token',
+    SCREEN_POLL_MS: '500',
+  });
+  const bridge = createBridgeServer(config, mock);
+  const auth = { authorization: 'Bearer inline-select-token' };
+
+  try {
+    const sse = createMockReqRes('/api/events?brief=0&delta=1&events=0', { headers: auth });
+    let raw = '';
+    sse.resStream.on('data', (c) => {
+      raw += c.toString('utf8');
+    });
+    await bridge.handleRequest(sse.req, sse.res);
+    await waitFor(() => parseSseFrames(raw).some((f) => f.event === 'ready'));
+    const ready = parseSseFrames(raw).find((f) => f.event === 'ready')!.data as {
+      clientId: string;
+      bridgeEpoch: string;
+    };
+
+    const selRes = await dispatch(bridge, '/api/events/select', {
+      method: 'POST',
+      headers: { ...auth, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        clientId: ready.clientId,
+        workspace: 'workspace:1',
+        surface: 'surface:1',
+        lines: 200,
+        selectionGen: 3,
+      }),
+    });
+    assert.equal(selRes.status, 200);
+    const selBody = JSON.parse(selRes.body) as {
+      ok: boolean;
+      bridgeEpoch: string;
+      selectionGen: number;
+      screen?: ScreenSnapshot;
+    };
+    assert.equal(selBody.ok, true);
+    assert.equal(selBody.selectionGen, 3);
+    assert.ok(selBody.screen, 'Expected initial screen snapshot inline in POST /api/events/select response');
+    assert.equal(selBody.screen.surfaceRef, 'surface:1');
+    assert.equal(selBody.screen.text, 'agy ready > ');
+    assert.equal(selBody.screen.selectionGen, 3);
+    assert.equal(selBody.screen.epoch, ready.bridgeEpoch);
+
+    // Matching SSE frame is still emitted for live streams
+    await waitFor(() => parseSseFrames(raw).some((f) => f.event === 'screen'));
+    const sseScreen = parseSseFrames(raw).find((f) => f.event === 'screen')!.data as ScreenSnapshot;
+    assert.equal(sseScreen.rev, selBody.screen.rev);
+
+    // When cmux rate-limits, POST /api/events/select still returns 200 with inline screenError
+    failMode = true;
+    const errRes = await dispatch(bridge, '/api/events/select', {
+      method: 'POST',
+      headers: { ...auth, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        clientId: ready.clientId,
+        workspace: 'workspace:2',
+        surface: 'surface:3',
+        lines: 200,
+        selectionGen: 4,
+      }),
+    });
+    assert.equal(errRes.status, 200);
+    const errBody = JSON.parse(errRes.body) as { ok: boolean; screenError?: string; screen?: ScreenSnapshot };
+    assert.equal(errBody.ok, true);
+    assert.equal(errBody.screen, undefined);
+    assert.match(errBody.screenError ?? '', /rate limit/i);
+
+    sse.req.emit('close');
+  } finally {
+    await bridge.stop();
+  }
+});
