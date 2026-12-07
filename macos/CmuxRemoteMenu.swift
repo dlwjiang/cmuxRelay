@@ -957,7 +957,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if st.cmuxErrorCode == "missing_socket" {
                     headline = "Running — open cmux.app"
                 } else if st.cmuxErrorCode == "cmux_only" {
-                    headline = "Running — cmux socket is cmux-only"
+                    headline = "Running — switch cmux socket to Password mode"
                 } else if st.cmuxErrorCode == "bad_password" || !st.hasCmuxPassword {
                     headline = "Running — cmux password needed"
                 } else {
@@ -1050,9 +1050,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Contextual Guided Fixes
         if let st = status, st.running, !st.cmuxReachable {
             menu.addItem(.separator())
-            let fixPw = NSMenuItem(title: "Fix: Set cmux Socket Password…", action: #selector(handleSetPassword), keyEquivalent: "")
-            fixPw.target = self
-            menu.addItem(fixPw)
+            if st.cmuxErrorCode == "missing_socket" {
+                let openCmux = NSMenuItem(title: "Open cmux.app", action: #selector(openCmuxApp), keyEquivalent: "")
+                openCmux.target = self
+                menu.addItem(openCmux)
+            } else {
+                let fixPw = NSMenuItem(title: "Fix: Set cmux Socket Password…", action: #selector(handleSetPassword), keyEquivalent: "")
+                fixPw.target = self
+                menu.addItem(fixPw)
+            }
         }
 
         if let st = status, st.running, (!st.tailscaleConnected || st.tailscaleUrl == nil) {
@@ -1096,14 +1102,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         userspaceItem.state = (status?.userspaceMode == true) ? .on : .off
         settingsMenu.addItem(userspaceItem)
 
-        let autostartItem = NSMenuItem(title: "Start at Login", action: #selector(toggleAutostart), keyEquivalent: "")
+        let autostartItem = NSMenuItem(title: "Start Bridge at Login", action: #selector(toggleAutostart), keyEquivalent: "")
         autostartItem.target = self
         autostartItem.state = (status?.autostart == true) ? .on : .off
         settingsMenu.addItem(autostartItem)
 
         settingsMenu.addItem(.separator())
 
-        let tsKeysItem = NSMenuItem(title: "Open Tailscale Auth Keys (Shadowrocket)…", action: #selector(openTailscaleKeys), keyEquivalent: "")
+        let tsKeysItem = NSMenuItem(title: "Open Tailscale Auth Keys…", action: #selector(openTailscaleKeys), keyEquivalent: "")
         tsKeysItem.target = self
         settingsMenu.addItem(tsKeysItem)
 
@@ -1359,6 +1365,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let token = status?.bridgeToken, !token.isEmpty else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(token, forType: .string)
+    }
+
+    @objc private func openCmuxApp() {
+        let appUrl = URL(fileURLWithPath: "/Applications/cmux.app")
+        if FileManager.default.fileExists(atPath: appUrl.path) {
+            NSWorkspace.shared.openApplication(at: appUrl, configuration: NSWorkspace.OpenConfiguration()) { [weak self] _, _ in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                    self?.refreshStatus(forceTailscale: false, completion: nil)
+                }
+            }
+        } else {
+            showAlert(title: "cmux.app not found", message: "Install cmux in /Applications/cmux.app (from https://cmux.com) and open it so its control socket is active.")
+        }
     }
 
     @objc private func openInBrowser() {

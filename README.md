@@ -6,9 +6,9 @@
 
 ### Your `cmux` coding agents, in your pocket.
 
-Monitor, read, and steer local Claude Code, Codex, Gemini, and Antigravity sessions from your iPhone over Tailscale—private, zero-dependency, and enhanced with optional local AI terminal parsing via [TermPrism v3](https://huggingface.co/dlwj/termprism-v3).
+Monitor, read, and steer local Claude Code, Codex, Gemini, and Antigravity sessions from your iPhone over Tailscale—private, zero-dependency, and enhanced with optional local AI terminal parsing via [TermPrism v5](https://huggingface.co/dlwj/termprism-v5).
 
-[Features](#what-makes-relay-different) &nbsp;·&nbsp; [TermPrism v3](#meet-termprism-v3) &nbsp;·&nbsp; [Setup Guide](#setup-guide) &nbsp;·&nbsp; [Architecture](#architecture--how-it-works) &nbsp;·&nbsp; [Configuration](#configuration--reference)
+[Features](#what-makes-relay-different) &nbsp;·&nbsp; [TermPrism v5](#meet-termprism-v5) &nbsp;·&nbsp; [Setup Guide](#setup-guide) &nbsp;·&nbsp; [Architecture](#architecture--how-it-works) &nbsp;·&nbsp; [Configuration](#configuration--reference)
 
 <br />
 
@@ -44,11 +44,11 @@ You kick off three coding agents in `cmux` on your Mac and step away for coffee,
 
 ---
 
-## Meet TermPrism v3
+## Meet TermPrism v5
 
 Raw terminal output is great on a 27-inch monitor and miserable on a phone—hard-wrapped prose, repeated tool headers, noisy HTTP logs, and sprawling thinking blocks bury the actual answer.
 
-Relay ships with built-in support for **[TermPrism v3](https://huggingface.co/dlwj/termprism-v3)**, a tiny **2.9 MB** quantized ONNX neural network that runs **100% locally on your Mac** (never in the cloud, never draining your phone's battery):
+Relay ships with built-in support for **[TermPrism v5](https://huggingface.co/dlwj/termprism-v5)**, a tiny **2.9 MB** quantized ONNX neural network that runs **100% locally on your Mac** (never in the cloud, never draining your phone's battery):
 
 * **Unwraps agent prose** so replies flow naturally at mobile width.
 * **Collapses thinking traces & verbose tool chrome** into clean expandable cards (preserving open/closed state across live updates).
@@ -64,7 +64,7 @@ Relay is intentionally focused on one workflow: you already use `cmux` on macOS 
 
 | If you want… | Best fit |
 | :--- | :--- |
-| A zero-migration iPhone remote for your existing `cmux` workspaces, private over Tailscale, with optional local AI readability (**TermPrism v3**) | **Relay** (this repo) |
+| A zero-migration iPhone remote for your existing `cmux` workspaces, private over Tailscale, with optional local AI readability (**TermPrism v5**) | **Relay** (this repo) |
 | A full `libghostty` PTY emulator for interactive TUIs (`vim`, `htop`) with detached sessions and a native iOS app | **Rex** |
 | An agent control plane with structured git worktrees and PR review UIs | **T3 Code** / **Happy** |
 | Raw browser PTY access to individual commands without `cmux` | **VibeTunnel** |
@@ -84,7 +84,7 @@ Everything you need to install, pair, and customize Relay—whether you just wan
 
 1. **macOS 13+** with Xcode Command Line Tools (`swiftc` — if missing, run `xcode-select --install`).
 2. **Node.js `22.18+`** (check with `node -v` — Relay uses Node's built-in TypeScript execution and has zero npm dependencies, so you do **not** run `npm install`).
-3. **[cmux](https://cmux.dev)** installed and running on your Mac.
+3. **[cmux](https://cmux.com)** installed and running on your Mac.
 4. **[Tailscale](https://tailscale.com)** installed and signed into the same Tailnet on both your Mac and your iPhone, with **MagicDNS** and **HTTPS Certificates** enabled in the [Tailscale Admin Console](https://login.tailscale.com/admin/dns).
 
 > **Just want to preview the UI first?** Skip `cmux` and Tailscale and run `npm run start:mock`, then open `http://127.0.0.1:4380` in your browser.
@@ -118,16 +118,17 @@ Optional install shortcuts:
 
 1. Open **cmux → Settings → Automation**.
 2. Set **Socket Control Mode** to **`password`** and set a password.
-3. Click the **Relay** icon in your macOS menu bar → **Settings** → paste that same `cmux` socket password once.
-4. Click **Start Bridge** (or toggle it on from the Relay menu bar).
+3. Click the **Relay** icon in your macOS menu bar → **Settings → Set cmux Socket Password…** (or click the **Fix: Set cmux Socket Password…** shortcut shown at the top of the menu), paste that password, and click **Save & Restart**.
 
-Relay will automatically generate a strong `BRIDGE_TOKEN`, start the local Node server on `127.0.0.1:4380`, and publish it privately over your Tailnet via `tailscale serve`.
+Relay auto-starts on launch, generates a strong `BRIDGE_TOKEN`, runs the local Node server on `127.0.0.1:4380`, and publishes it privately over your Tailnet via `tailscale serve`.
+
+> **Tip for `cmux` `:port` badges:** Switching `cmux` to Socket Control Mode = `password` disables `cmux`'s built-in zsh port-badge hook on some versions. If your purple `:3000` / `:8765` badges stop appearing in new panes, see [cmux-dark-trench (`--with-zsh-ports`)](https://github.com/dlwjiang/cmux-dark-trench#1-socket-control-mode--password-breaks-purple-port-badges-ttynil-ports).
 
 ---
 
 ## Step 3 — Pair Your iPhone & Install as a PWA
 
-1. Click **Relay** in the macOS menu bar → **Pair iPhone (QR)**.
+1. Click **Relay** in the macOS menu bar → **Pair iPhone (QR Code)…**.
 2. Scan the QR code with your iPhone Camera and open the link in Safari.
    * The single-use pairing code exchanges automatically for an `HttpOnly` session cookie over your private Tailscale HTTPS URL.
 3. In Safari, tap **Share → Add to Home Screen** to install **Relay**.
@@ -135,22 +136,22 @@ Relay will automatically generate a strong `BRIDGE_TOKEN`, start the local Node 
 
 ---
 
-## Step 4 — Enable TermPrism v3 (Optional)
+## Step 4 — Enable TermPrism v5 (Optional)
 
 You have two ways to enable the **Prism** toggle:
 
-* **Zero-setup (in the app):** Tap **Prism** in the terminal toolbar. On first use, Relay automatically downloads and SHA-256 verifies the `v3-tiny` model (`2.9 MB`) and ONNX Runtime WebAssembly files (`14 MB`) into `~/.local/share/cmux-remote/termprism`, loads the engine on your Mac, and switches the view.
+* **Zero-setup (in the app):** Tap **Prism** in the terminal toolbar. On first use, Relay automatically downloads and SHA-256 verifies the `v5-tiny` model (`2.9 MB`) and ONNX Runtime WebAssembly files (`14 MB`) into `~/.local/share/cmux-remote/termprism`, loads the engine on your Mac, and switches the view.
 * **Pre-download via CLI:**
 
 ```bash
-# Default fast model (v3-tiny, 2.9 MB)
+# Default fast model (v5-tiny, 2.9 MB)
 npm run setup:termprism
 
-# Optional higher-capacity model (v3-small, 4.8 MB)
+# Optional alternate models (v4-tiny, v3-tiny, or v3-small)
 npm run setup:termprism -- --model v3-small
 ```
 
-To use `v3-small` at runtime, set `TERMPRISM_MODEL=v3-small` when starting the bridge (see [Configuration](#configuration--reference)).
+To use a different model at runtime, set `TERMPRISM_MODEL` when starting the bridge (see [Configuration](#configuration--reference)).
 
 ---
 
@@ -181,17 +182,17 @@ flowchart LR
   Phone["iPhone PWA<br/>(Classic | Prism)"] <-- "Persistent SSE +<br/>Line Deltas (Tailscale HTTPS)" --> Bridge["Node Bridge<br/>127.0.0.1:4380"]
   MenuBar["Relay.app (Swift)"] -- "Loopback Control<br/>& QR Pairing" --> Bridge
   Bridge -- "Unix Socket<br/>JSON-RPC" --> Cmux["cmux"]
-  Bridge -- "Local ONNX WASM<br/>(Lazy-Loaded)" --> Prism["TermPrism v3"]
+  Bridge -- "Local ONNX WASM<br/>(Lazy-Loaded)" --> Prism["TermPrism v5"]
   Bridge --> Caff["macOS caffeinate"]
 ```
 
-### TermPrism v3: Where It Runs, Size & Speed
+### TermPrism v5: Where It Runs, Size & Speed
 
 * **Where it runs:** Locally on your Mac inside the Node.js bridge process ([`src/termprism.ts`](src/termprism.ts)) using ONNX Runtime WebAssembly (`ort-wasm-simd-threaded.wasm`). Your iPhone never downloads the model or runs inference—it only receives compact structured JSON blocks over SSE (`event: prism`).
 * **Disk footprint:**
   * **In git:** `99 KB` of plain text ([`vendor/termprism/termprism_runtime.mjs`](vendor/termprism/termprism_runtime.mjs) + [`vendor/termprism/tokenizer.json`](vendor/termprism/tokenizer.json)).
-  * **Downloaded locally (SHA-256 verified):** `2.9 MB` (`termprism_v3_tiny_int8.onnx`, default) or `4.8 MB` (`termprism_v3_small_int8.onnx`) from [`dlwj/termprism-v3`](https://huggingface.co/dlwj/termprism-v3), plus `14 MB` for `onnxruntime-web@1.31.1` WASM files (~17 MB total).
-* **Measured performance (Apple Silicon, `v3-tiny`, 200 dense lines / ~3,000 tokens):**
+  * **Downloaded locally (SHA-256 verified):** `2.9 MB` (`termprism_v5_tiny_int8.onnx`, default) from [`dlwj/termprism-v5`](https://huggingface.co/dlwj/termprism-v5) (or optional `v4-tiny` / `v3-tiny` / `v3-small`), plus `14 MB` for `onnxruntime-web@1.31.1` WASM files (~17 MB total).
+* **Measured performance (Apple Silicon, `tiny`, 200 dense lines / ~3,000 tokens):**
   * **Classic mode (Prism off):** `0 MB` RAM, `0%` CPU (strictly lazy-loaded).
   * **Cold start (first Prism toggle):** ~200 ms WASM/model init + first parse (~760 ms total).
   * **Warm full parse (new tab):** ~65 ms per 512-token window (~65–130 ms for a typical 50-line screen; ~530 ms for 200 dense lines).
@@ -233,13 +234,13 @@ flowchart LR
 | `ALLOWED_TAILSCALE_USERS` | *(unset)* | Comma-separated allowlist of Tailscale logins (`you@example.com`) |
 | `ALLOWED_HOSTS` | *(unset)* | Extra allowed `Host` headers beyond loopback and `*.ts.net` |
 | `COOKIE_SECURE` | `auto` | `auto`, `true`, or `false` |
-| `SCREEN_POLL_MS` | `900` | Active surface poll interval (ms) |
-| `SCREEN_IDLE_POLL_MS` | `2500` | Idle backoff poll interval (ms) |
+| `SCREEN_POLL_MS` | `350` | Active surface poll interval (ms) |
+| `SCREEN_IDLE_POLL_MS` | `1100` | Idle backoff poll interval (ms) |
 | `STATE_POLL_MS` | `3000` | Fallback workspace sync interval (ms) |
 | `MAX_SSE_CLIENTS` | `16` | Global concurrent SSE connection limit |
 | `MAX_SSE_PER_IDENTITY` | `6` | Per-session/IP concurrent SSE connection limit |
 | `TERMPRISM_DIR` | `~/.local/share/cmux-remote/termprism` | Directory for TermPrism ONNX & ORT WASM assets |
-| `TERMPRISM_MODEL` | `v3-tiny` | TermPrism model variant (`v3-tiny` 2.9 MB or `v3-small` 4.8 MB) |
+| `TERMPRISM_MODEL` | `v5-tiny` | TermPrism model variant (`v5-tiny` default, `v4-tiny`, `v3-tiny`, or `v3-small`) |
 | `PUSH_STATE_PATH` | *(app data dir)* | Custom path for persisted Web Push subscriptions / VAPID keys |
 | `SESSION_STATE_PATH` | *(app data dir)* | Custom path for persisted session store |
 | `MOCK_MODE` | `0` | Run with simulated workspaces and agents (`npm run start:mock`) |
@@ -279,7 +280,7 @@ tests/                   # Node built-in test runner suite (zero dependencies)
 * **Node fails to run `.ts` files:** Ensure you're on **Node 22.18+** (`node -v`). Earlier Node 22 releases required `--experimental-strip-types` or didn't support native TypeScript execution.
 * **iPhone can't reach the QR URL:** Confirm both your Mac and iPhone are connected to the same Tailscale account, and that **MagicDNS** + **HTTPS Certificates** are enabled in your Tailscale Admin Console. Run `tailscale serve status` on your Mac to verify port `4380` is mapped.
 * **Running Clash, Surge, or Shadowrocket on your Mac:** Follow [docs/VPN_TAILSCALE_GUIDE.md](docs/VPN_TAILSCALE_GUIDE.md) to run Tailscale in userspace mode alongside your proxy.
-* **`cmux` shows empty workspaces or socket auth errors:** Verify **cmux → Settings → Automation → Socket Control Mode** is set to **`password`** and matches the password saved in **Relay → Settings** (or `CMUX_SOCKET_PASSWORD`).
+* **`cmux` shows empty workspaces or socket auth errors:** Verify **cmux → Settings → Automation → Socket Control Mode** is set to **`password`** and matches the password saved in **Relay → Settings → Set cmux Socket Password…** (or `CMUX_SOCKET_PASSWORD`).
 * **No iOS push notifications or Home Screen badges:** Apple requires the site to be opened from the **Home Screen icon** (Safari → Share → Add to Home Screen) over HTTPS, not inside a normal Safari tab.
 * **TermPrism download fails on a restricted network:** Pre-fetch manually via `npm run setup:termprism` on a network with access to `huggingface.co` and `cdn.jsdelivr.net`, or place the verified files in a custom folder and point `TERMPRISM_DIR` to it.
 
@@ -299,4 +300,4 @@ npm run start:mock
 
 ---
 
-[VPN & Tailscale Coexistence](docs/VPN_TAILSCALE_GUIDE.md) &nbsp;·&nbsp; [TermPrism v3 on Hugging Face](https://huggingface.co/dlwj/termprism-v3) &nbsp;·&nbsp; [MIT License](LICENSE)
+[VPN & Tailscale Coexistence](docs/VPN_TAILSCALE_GUIDE.md) &nbsp;·&nbsp; [TermPrism v5 on Hugging Face](https://huggingface.co/dlwj/termprism-v5) &nbsp;·&nbsp; [MIT License](LICENSE)

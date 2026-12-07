@@ -18,14 +18,20 @@ PLIST_PATH="$HOME/Library/LaunchAgents/com.cmux.remote-bridge.plist"
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
 
+node_version_supported() {
+  local bin="$1"
+  "$bin" -e '
+    const [maj, min] = process.versions.node.split(".").map(Number);
+    process.exit(maj > 22 || (maj === 22 && min >= 18) ? 0 : 1);
+  ' >/dev/null 2>&1
+}
+
 find_node() {
   local candidate
-  # Prefer nvm Node 22+ / 24+ if installed
+  # Prefer nvm Node 22.18+ / 24+ if installed
   if [[ -d "$HOME/.nvm/versions/node" ]]; then
     for candidate in $(ls -1d "$HOME/.nvm/versions/node"/v*/bin/node 2>/dev/null | sort -V -r); do
-      local major
-      major="$("$candidate" -p 'Number(process.versions.node.split(".")[0])' 2>/dev/null || echo 0)"
-      if [[ "$major" -ge 22 ]]; then
+      if [[ -x "$candidate" ]] && node_version_supported "$candidate"; then
         echo "$candidate"
         return 0
       fi
@@ -33,13 +39,9 @@ find_node() {
   fi
 
   for candidate in "$(command -v node 2>/dev/null || true)" /opt/homebrew/bin/node /usr/local/bin/node; do
-    if [[ -n "$candidate" && -x "$candidate" ]]; then
-      local major
-      major="$("$candidate" -p 'Number(process.versions.node.split(".")[0])' 2>/dev/null || echo 0)"
-      if [[ "$major" -ge 22 ]]; then
-        echo "$candidate"
-        return 0
-      fi
+    if [[ -n "$candidate" && -x "$candidate" ]] && node_version_supported "$candidate"; then
+      echo "$candidate"
+      return 0
     fi
   done
 
@@ -110,8 +112,8 @@ ensure_config() {
     local token
     token="$(openssl rand -hex 24)"
     cat > "$CONFIG_FILE" <<EOF
-# cmux-remote-pwa configuration (chmod 600)
-# Edit this file anytime, then stop & start to apply.
+# Relay (cmux-remote) configuration (chmod 600)
+# Edit this file anytime, then restart Relay to apply.
 
 PORT=4380
 BRIDGE_TOKEN=${token}
@@ -205,7 +207,7 @@ curl_with_auth() {
 pair_url_json() {
   load_config
   if ! is_pid_running "$BRIDGE_PID_FILE"; then
-    echo '{"ok":false,"error":"Bridge is not running. Start cmux Remote first."}'
+    echo '{"ok":false,"error":"Bridge is not running. Start Relay first."}'
     exit 1
   fi
   local resp
@@ -483,14 +485,14 @@ start_bridge() {
 
   local node_bin
   if ! node_bin="$(find_node)"; then
-    echo "ERROR: Node.js 22+ is required but was not found."
+    echo "ERROR: Node.js 22.18+ is required (for built-in TypeScript support) but was not found."
     exit 1
   fi
 
   if is_pid_running "$BRIDGE_PID_FILE"; then
-    echo "cmux remote bridge is already running (PID $(cat "$BRIDGE_PID_FILE"))."
+    echo "Relay bridge is already running (PID $(cat "$BRIDGE_PID_FILE"))."
   else
-    echo "Starting cmux remote bridge on 127.0.0.1:${PORT}..."
+    echo "Starting Relay bridge on 127.0.0.1:${PORT}..."
     (
       cd "$REPO_DIR"
       nohup "$node_bin" src/index.ts >> "$BRIDGE_LOG_FILE" 2>&1 </dev/null &
@@ -579,7 +581,7 @@ stop_process_cleanly() {
 stop_bridge() {
   load_config
 
-  stop_process_cleanly "$BRIDGE_PID_FILE" "cmux remote bridge"
+  stop_process_cleanly "$BRIDGE_PID_FILE" "Relay bridge"
 
   local ts_bin
   if ts_bin="$(find_tailscale)"; then
@@ -600,7 +602,7 @@ stop_bridge() {
 
 status_bridge() {
   load_config
-  echo "=== cmux remote status ==="
+  echo "=== Relay status ==="
   if is_pid_running "$BRIDGE_PID_FILE"; then
     echo "Bridge:          RUNNING (PID $(cat "$BRIDGE_PID_FILE"), port ${PORT})"
   else
@@ -714,7 +716,7 @@ caffeinate_cmd() {
 restart_bridge() {
   load_config
 
-  stop_process_cleanly "$BRIDGE_PID_FILE" "cmux remote bridge"
+  stop_process_cleanly "$BRIDGE_PID_FILE" "Relay bridge"
 
   # Keep an already-running userspace tailscaled alive across bridge restarts so we don't
   # drop the Tailscale session or force a cold controlplane reconnect. Only stop an orphaned

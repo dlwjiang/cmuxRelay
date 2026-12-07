@@ -109,6 +109,47 @@ test('detectTerminalActivity accurately detects working, needs_input, and idle s
     ),
     'idle'
   );
+
+  // Antigravity idle prompt with an active background task tray row must detect working
+  assert.equal(
+    detectTerminalActivity(
+      [
+        'Waiting for the Colab run to complete.',
+        '',
+        '>',
+        '──────────────────────────────────────────────────────────────────────────────',
+        '• [19:30:42] .venv/bin/lab run EXP-104-termprism-v6-consensus-and-a... running',
+        '──────────────────────────────────────────────────────────────────────────────',
+        '● Neon ▪▪▪▫ auto 1 task ../GitHub/Collab main · ━─────── 10% · ● 82%',
+      ].join('\n')
+    ),
+    'working'
+  );
+
+  // Completed / failed background task rows or plain bulleted prose mentioning "running" must stay idle
+  assert.equal(
+    detectTerminalActivity(
+      [
+        '>',
+        '──────────────────────────────────────────────────────────────────────────────',
+        '• [19:30:42] .venv/bin/lab run EXP-104-termprism-v6-consensus-and-a... completed',
+        '──────────────────────────────────────────────────────────────────────────────',
+        '● Neon ▪▪▪▫ auto ../GitHub/Collab main · ━─────── 10% · ● 82%',
+      ].join('\n')
+    ),
+    'idle'
+  );
+  assert.equal(
+    detectTerminalActivity(
+      [
+        '• Server is currently running',
+        '>',
+        '──────────────────────────────────────────────────────────────────────────────',
+        '● Neon ▪▪▪▫ auto ../GitHub/Collab main · ━─────── 10% · ● 82%',
+      ].join('\n')
+    ),
+    'idle'
+  );
 });
 
 test('hashActivityTail ignores volatile agent footer redraws (quota ticks, dividers, shortcut hints)', () => {

@@ -110,7 +110,7 @@
           </div>
           <label class="field">
             <span>Launch Command</span>
-            <input id="ws-cmd-input" type="text" placeholder="claude or codex" />
+            <input id="ws-cmd-input" type="text" placeholder="e.g. claude, codex, agy, gemini" />
           </label>
           <p id="new-ws-error" class="error-text hidden"></p>
           <div class="modal-actions">
@@ -344,8 +344,8 @@
               <button class="key-btn" data-key="down" type="button" disabled>↓</button>
             </div>
             <div id="render-mode-toggle" class="render-mode-toggle" role="group" aria-label="Terminal view mode">
-              <button type="button" class="mode-seg-btn is-active" data-mode="classic" aria-pressed="true">Classic</button>
-              <button type="button" class="mode-seg-btn" data-mode="prism" aria-pressed="false">
+              <button type="button" class="mode-seg-btn is-active" data-mode="classic" aria-pressed="true" title="Raw terminal view">Classic</button>
+              <button type="button" class="mode-seg-btn" data-mode="prism" aria-pressed="false" title="Readable mobile blocks (local AI)">
                 <span id="prism-mode-spinner" class="mode-seg-spinner hidden" aria-hidden="true"></span>
                 <span>Prism</span>
               </button>

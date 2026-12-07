@@ -116,6 +116,10 @@ const INTERRUPT_HINT_RE =
 const PROGRESS_LINE_RE =
   /^(?:[•·◦▸▶⟳⏳✦✧✻✽✶✳*]\s*)?(?:thinking|working|generating|streaming|running|calling|reading|searching|editing|analyzing|planning|compiling|building|installing|evaluating|executing|writing|fetching|loading|reasoning|waiting for model)\b.*(?:\.{3}|…|\(\s*\d+(?:\.\d+)?s\b|\b\d+m\s*\d+s\b)/i;
 
+// Antigravity background task tray row, e.g.:
+// `• [19:30:42] .venv/bin/lab run EXP-104-termprism-v6-consensus-and-a... running`
+const BACKGROUND_TASK_RUNNING_RE = /^[•●◦▸▶]\s*\[\d{2}:\d{2}:\d{2}\]\s+.+\brunning\s*$/i;
+
 const COMPLETED_TIMER_RE = /\b(?:done|finished|completed|took|passed|failed|ran in|elapsed)\b/i;
 
 const ELAPSED_TIMER_RE = /(?:\(\s*\d+s\b|[·•]\s*\d+(?:\.\d+)?s\b|\b\d+m\s*\d+s\b)/i;
@@ -183,7 +187,14 @@ export function detectTerminalActivity(
   if (activeTail.some((line) => SPINNER_RE.test(line))) {
     return 'working';
   }
-  if (activeTail.some((line) => INTERRUPT_HINT_RE.test(line) || PROGRESS_LINE_RE.test(line))) {
+  if (
+    activeTail.some(
+      (line) =>
+        INTERRUPT_HINT_RE.test(line) ||
+        PROGRESS_LINE_RE.test(line) ||
+        BACKGROUND_TASK_RUNNING_RE.test(line)
+    )
+  ) {
     return 'working';
   }
   if (

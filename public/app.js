@@ -6348,7 +6348,7 @@ els.awakeToggleBtn.addEventListener('click', async () => {
       body: JSON.stringify({ enabled: next }),
     });
     renderCaffeinateButton(res);
-    showToast(res.active ? 'Caffeinate on' : 'Caffeinate off');
+    showToast(res.active ? 'Keeping Mac awake' : 'Mac sleep restored');
   } catch (err) {
     showToast(err.message);
   } finally {
