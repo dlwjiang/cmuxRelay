@@ -61,6 +61,53 @@ const AGENT_TITLE_RE =
 const SERVER_TITLE_RE =
   /\b(npm|pnpm|yarn|bun|vite|next|nuxt|uvicorn|gunicorn|fastapi|rails|django|flask|docker|docker-compose|postgres|redis|supabase|cargo\s+run|go\s+run|http\.server|storybook|turbo|webpack|esbuild|tsc\s+-w|nodemon|tsx\s+watch|dev|serve|watch|server|worker|tailscale)\b/i;
 
+const SHELL_CMD_HEAD_RE =
+  /^(?:zsh|bash|sh|fish|csh|tcsh|ssh|scp|sftp|rsync|git|gh|vim|nvim|vi|nano|emacs|less|more|man|top|htop|btop|tail|head|grep|rg|ag|find|fd|ls|ll|cd|cat|bat|curl|wget|python|python3|node|ruby|perl|go|cargo|rustc|make|cmake|brew|apt|yum|pacman|kubectl|helm|terraform|aws|gcloud|az|psql|sqlite3|mysql|mongosh|redis-cli|tmux|screen|sudo|env|export|watch|docker|podman|ffmpeg|magick)\b/i;
+
+const USER_HOST_TITLE_RE = /^[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+(?::|\s|$)/;
+
+const AGENT_SCREEN_PATTERNS: RegExp[] = [
+  // Antigravity / agy / Claude / Codex / Gemini model + effort/auto/model footer
+  /[●◆◉○◈◇]\s+[A-Za-z0-9._-]+\s+(?:[▪▫■□▮▯]{2,}|\S+.*\/model\b)/i,
+  // Context progress bar + quota indicator (e.g. `──────── 15% · ● 88%` or `main · ━─── 8%`)
+  /[━─\-]{4,}\s*\d+%\s*[·•]\s*[●◐◑◒◓◔◕]\s*\d+%/,
+  /^[a-zA-Z0-9._/-]+\s*[·•]\s*[━─\-]{3,}\s*\d+%/,
+  /[◐◑◒◓◔◕]\s*\d+%(?:\s*[·•]\s*\d+[dhms])/,
+  // Agent CLI keyboard hints & chrome
+  /(?:^|\s)(?:\?\s*for shortcuts\b|shift\+tab to cycle\b|alt\+m to cycle\b|ctrl\+[or] to expand\b|esc(?:ape)? to (?:interrupt|cancel)\b)/i,
+  // Agent reasoning & structured tool rows
+  /^[○●▸▾]\s*Thought for\s+\d/i,
+  /^[•●⏺◆⚡]\s*(?:Ran|Running|Explored|Edited|Wrote|Read|Searched)\b(?:\s+\d+\s+[a-zA-Z]+|\s*\()/i,
+  // Explicit agent CLI headers
+  /\b(?:Antigravity|Claude Code|OpenAI Codex|Gemini CLI)\b/i,
+];
+
+export function detectAgentScreen(rawText: string): boolean {
+  const clean = stripAnsi(rawText || '').replace(/\r/g, '');
+  if (!clean.trim()) return false;
+  const lines = clean
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (lines.length === 0) return false;
+  const windowLines = lines.slice(-40);
+  return windowLines.some((line) => AGENT_SCREEN_PATTERNS.some((re) => re.test(line)));
+}
+
+function isConversationalAgentTitle(title: string): boolean {
+  if (USER_HOST_TITLE_RE.test(title)) return false;
+  const stripped = title.replace(/^[\u2800-\u28ff•·◦▸▶⟳⏳✦✧✻✽✶✳*○●◆◇]\s+/, '').trim();
+  if (!stripped || PATH_ONLY_TITLE_RE.test(stripped)) return false;
+  const words = stripped.split(/\s+/).filter(Boolean);
+  if (words.length < 3) return false;
+  if (SHELL_CMD_HEAD_RE.test(stripped)) return false;
+  // Exclude obvious CLI invocations with flags like `mytool --flag`
+  if (words.some((w) => /^--[a-z0-9-]+$/i.test(w))) return false;
+  // Require at least 2 plain alphabetic words (natural language topic / prompt)
+  const alphaWords = words.filter((w) => /^[A-Za-z][A-Za-z0-9'’-]*[.,?!…:;]?$/.test(w));
+  return alphaWords.length >= 2;
+}
+
 const SPINNER_RE = /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]/;
 
 const INTERRUPT_HINT_RE =
@@ -80,10 +127,14 @@ const IDLE_PROMPT_RE = /^(?:[$%#❯›>]|.+[$%#❯›>])\s*$/;
 
 export function classifySurfaceRole(
   surface: Pick<SurfaceSummary, 'ref' | 'title' | 'type'>,
-  sidebar?: SidebarMetadata
+  sidebar?: SidebarMetadata,
+  options?: { isAgentScreen?: boolean }
 ): SurfaceRole {
   if (surface.type === 'agent-session') return 'agent';
   if (sidebar?.agents?.some((a) => a.surfaceRef && a.surfaceRef === surface.ref)) {
+    return 'agent';
+  }
+  if (options?.isAgentScreen) {
     return 'agent';
   }
   const title = (surface.title || '').trim();
@@ -97,6 +148,9 @@ export function classifySurfaceRole(
   }
   if (SERVER_TITLE_RE.test(title)) {
     return 'server';
+  }
+  if (isConversationalAgentTitle(title)) {
+    return 'agent';
   }
   return 'shell';
 }

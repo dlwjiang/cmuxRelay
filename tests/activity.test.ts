@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   classifySurfaceRole,
+  detectAgentScreen,
   detectTerminalActivity,
   hashActivityTail,
 } from '../src/activity.ts';
@@ -142,4 +143,66 @@ test('hashActivityTail ignores volatile agent footer redraws (quota ticks, divid
 
   assert.equal(hashActivityTail(frameA), hashActivityTail(frameB));
   assert.notEqual(hashActivityTail(frameA), hashActivityTail(frameC));
+});
+
+test('classifySurfaceRole and detectAgentScreen recognize conversational and screen-backed agent sessions', () => {
+  assert.equal(
+    classifySurfaceRole({
+      ref: 's:20',
+      title: 'what are soem ideas for things we can build that would...',
+      type: 'terminal',
+    }),
+    'agent'
+  );
+  assert.equal(
+    classifySurfaceRole({
+      ref: 's:21',
+      title: 'fix initial terminal attach latency',
+      type: 'terminal',
+    }),
+    'agent'
+  );
+  // Path-only title still defaults to shell until screen content confirms an agent TUI
+  assert.equal(
+    classifySurfaceRole({
+      ref: 's:22',
+      title: '.../Documents/GitHub/3dModeling/output',
+      type: 'terminal',
+    }),
+    'shell'
+  );
+  assert.equal(
+    classifySurfaceRole(
+      {
+        ref: 's:22',
+        title: '.../Documents/GitHub/3dModeling/output',
+        type: 'terminal',
+      },
+      undefined,
+      { isAgentScreen: true }
+    ),
+    'agent'
+  );
+  // Common multi-word shell commands stay shells
+  assert.equal(
+    classifySurfaceRole({ ref: 's:23', title: 'git log --oneline', type: 'terminal' }),
+    'shell'
+  );
+  assert.equal(
+    classifySurfaceRole({ ref: 's:24', title: 'david@mac ~/repo', type: 'terminal' }),
+    'shell'
+  );
+
+  // Screen content detection for agy / Claude / Codex TUIs vs plain shell
+  assert.equal(
+    detectAgentScreen(
+      [
+        '○ Thought for 1m 28s (Identified active dialog target)',
+        '◆ Neon  ▪▪▪▫   auto  .../Documents/GitHub/3dModeling/output',
+        'main  ──────── 15% · ● 88%',
+      ].join('\n')
+    ),
+    true
+  );
+  assert.equal(detectAgentScreen('david@mac ~/Documents/GitHub/cmux % ls -la\nREADME.md\n% '), false);
 });

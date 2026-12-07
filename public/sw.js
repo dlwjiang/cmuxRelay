@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'cmux-remote-';
-const CACHE_NAME = 'cmux-remote-v35';
+const CACHE_NAME = 'cmux-remote-v40';
 const NETWORK_FIRST_ASSETS = new Set(['/', '/index.html', '/styles.css', '/app.js']);
 const STATIC_ICON_ASSETS = [
   '/manifest.webmanifest',

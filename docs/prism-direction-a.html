@@ -1,0 +1,1532 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TermPrism — Direction A Refinements (High Contrast · Compact · Full-Bleed Turns)</title>
+  <style>
+    :root {
+      --mono: "SF Mono", ui-monospace, "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+
+      /* Page chrome */
+      --page-bg: #e6ebf2;
+      --page-surface: #ffffff;
+      --page-border: rgba(15, 23, 42, 0.12);
+      --page-ink: #0f172a;
+      --page-muted: #475569;
+
+      /* Relay Light — boosted contrast palette */
+      --bg: #ffffff;
+      --surface: #ffffff;
+      --surface-subtle: #f1f5f9;
+      --border: rgba(15, 23, 42, 0.11);
+      --border-strong: rgba(15, 23, 42, 0.22);
+
+      --ink: #020617;
+      --ink-secondary: #1e293b;
+      --ink-muted: #475569;
+      --ink-faint: #64748b;
+
+      --accent: #1d4ed8;
+      --accent-soft: rgba(29, 78, 216, 0.12);
+
+      /* High-contrast strata tokens (Light) */
+      --thought-bg: #e6eeff;
+      --thought-border: rgba(29, 78, 216, 0.26);
+      --thought-ink: #1e3a8a;
+      --thought-label: #1d4ed8;
+      --thought-pill-bg: #ffffff;
+
+      --ledger-bg: #e5eaf1;
+      --ledger-border: rgba(15, 23, 42, 0.18);
+      --ledger-row-div: rgba(15, 23, 42, 0.09);
+      --ledger-cmd: #334155;
+
+      /* Dark-well console tokens (used in A3 even in Light mode) */
+      --well-bg: #111827;
+      --well-border: #020617;
+      --well-div: rgba(255, 255, 255, 0.08);
+      --well-cmd: #cbd5e1;
+      --well-meta: #64748b;
+      --well-run: #fbbf24;
+      --well-read: #38bdf8;
+      --well-live: #34d399;
+
+      /* Semantic verbs */
+      --tool-run: #9a3412;
+      --tool-run-dot: #d97706;
+      --tool-read: #0369a1;
+      --tool-read-dot: #0284c7;
+      --tool-live: #065f46;
+      --tool-live-dot: #10b981;
+      --tool-live-bg: #d1fae5;
+      --tool-live-border: rgba(5, 150, 105, 0.42);
+
+      /* Full-bleed user turn variants (Light) */
+      --bleed-dark-bg: #0f172a;
+      --bleed-dark-ink: #f8fafc;
+      --bleed-dark-caret: #60a5fa;
+      --bleed-dark-meta: #94a3b8;
+
+      --bleed-blue-bg: #1d4ed8;
+      --bleed-blue-ink: #ffffff;
+      --bleed-blue-caret: #bfdbfe;
+      --bleed-blue-meta: rgba(255, 255, 255, 0.72);
+
+      --bleed-slab-bg: #dbeafe;
+      --bleed-slab-ink: #0f172a;
+      --bleed-slab-rule: #1d4ed8;
+      --bleed-slab-meta: #1e40af;
+
+      --diff-add-bg: rgba(16, 185, 129, 0.14);
+      --diff-add-ink: #065f46;
+      --diff-del-bg: rgba(220, 38, 38, 0.12);
+      --diff-del-ink: #991b1b;
+
+      --phone-frame: #0f172a;
+      --phone-shadow: 0 22px 50px rgba(15, 23, 42, 0.16), 0 2px 8px rgba(15, 23, 42, 0.08);
+    }
+
+    html[data-theme="dark"] {
+      --page-bg: #05080f;
+      --page-surface: #0d131f;
+      --page-border: rgba(255, 255, 255, 0.1);
+      --page-ink: #f1f5f9;
+      --page-muted: #94a3b8;
+
+      --bg: #0c121e;
+      --surface: #111827;
+      --surface-subtle: #182235;
+      --border: rgba(255, 255, 255, 0.1);
+      --border-strong: rgba(255, 255, 255, 0.2);
+
+      --ink: #f8fafc;
+      --ink-secondary: #e2e8f0;
+      --ink-muted: #94a3b8;
+      --ink-faint: #64748b;
+
+      --accent: #60a5fa;
+      --accent-soft: rgba(96, 165, 250, 0.16);
+
+      /* High-contrast strata tokens (Dark) */
+      --thought-bg: #172544;
+      --thought-border: rgba(96, 165, 250, 0.34);
+      --thought-ink: #dbeafe;
+      --thought-label: #93c5fd;
+      --thought-pill-bg: #0c1528;
+
+      --ledger-bg: #060911;
+      --ledger-border: rgba(255, 255, 255, 0.13);
+      --ledger-row-div: rgba(255, 255, 255, 0.07);
+      --ledger-cmd: #94a3b8;
+
+      --well-bg: #04070d;
+      --well-border: rgba(255, 255, 255, 0.16);
+      --well-div: rgba(255, 255, 255, 0.07);
+      --well-cmd: #cbd5e1;
+      --well-meta: #64748b;
+
+      --tool-run: #fbbf24;
+      --tool-run-dot: #f59e0b;
+      --tool-read: #38bdf8;
+      --tool-read-dot: #38bdf8;
+      --tool-live: #34d399;
+      --tool-live-dot: #10b981;
+      --tool-live-bg: rgba(16, 185, 129, 0.16);
+      --tool-live-border: rgba(52, 211, 153, 0.4);
+
+      /* Full-bleed user turn variants (Dark) */
+      --bleed-dark-bg: #f1f5f9;
+      --bleed-dark-ink: #020617;
+      --bleed-dark-caret: #1d4ed8;
+      --bleed-dark-meta: #475569;
+
+      --bleed-blue-bg: #2563eb;
+      --bleed-blue-ink: #ffffff;
+      --bleed-blue-caret: #bfdbfe;
+      --bleed-blue-meta: rgba(255, 255, 255, 0.78);
+
+      --bleed-slab-bg: #1e3a8a;
+      --bleed-slab-ink: #f8fafc;
+      --bleed-slab-rule: #60a5fa;
+      --bleed-slab-meta: #bfdbfe;
+
+      --diff-add-bg: rgba(16, 185, 129, 0.18);
+      --diff-add-ink: #6ee7b7;
+      --diff-del-bg: rgba(248, 113, 113, 0.16);
+      --diff-del-ink: #fca5a5;
+
+      --phone-frame: #1e293b;
+      --phone-shadow: 0 28px 60px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.06);
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--page-bg);
+      color: var(--page-ink);
+      min-height: 100vh;
+    }
+
+    /* Sticky workbench bar */
+    .workbench-bar {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      background: color-mix(in srgb, var(--page-surface) 92%, transparent);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border-bottom: 1px solid var(--page-border);
+      padding: 12px 20px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .brand {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 14.5px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .brand-tag {
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 600;
+      padding: 2px 6px;
+      border-radius: 5px;
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+
+    .brand p {
+      margin: 0;
+      font-size: 11.5px;
+      color: var(--page-muted);
+    }
+
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .control-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      padding: 3px;
+      border-radius: 9px;
+      background: var(--page-bg);
+      border: 1px solid var(--page-border);
+    }
+
+    .control-label {
+      font-size: 10px;
+      font-weight: 650;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--page-muted);
+      padding: 0 7px 0 6px;
+      user-select: none;
+    }
+
+    .ctrl-btn {
+      appearance: none;
+      border: 0;
+      background: transparent;
+      color: var(--page-muted);
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 500;
+      padding: 4px 8px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: background 120ms ease, color 120ms ease;
+    }
+
+    .ctrl-btn:hover { color: var(--page-ink); }
+    .ctrl-btn.active {
+      background: var(--page-surface);
+      color: var(--page-ink);
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.1);
+      font-weight: 650;
+    }
+
+    .hint-strip {
+      max-width: 1760px;
+      margin: 12px auto 0;
+      padding: 0 22px;
+      font-size: 11.5px;
+      color: var(--page-muted);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      align-items: center;
+    }
+
+    .hint-strip code {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      background: var(--page-surface);
+      border: 1px solid var(--page-border);
+      padding: 1px 5px;
+      border-radius: 5px;
+      color: var(--page-ink);
+    }
+
+    /* Gallery */
+    .gallery {
+      max-width: 1760px;
+      margin: 0 auto;
+      padding: 16px 22px 56px;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(393px, 1fr));
+      gap: 24px;
+      align-items: start;
+      justify-items: center;
+    }
+
+    .gallery.focus-mode { grid-template-columns: minmax(393px, 430px); justify-content: center; }
+
+    .concept-card {
+      width: 393px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .concept-card.hidden { display: none; }
+
+    .concept-meta {
+      background: var(--page-surface);
+      border: 1px solid var(--page-border);
+      border-radius: 13px;
+      padding: 11px 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .concept-meta-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .concept-meta h2 {
+      margin: 0;
+      font-size: 13.5px;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+    }
+
+    .concept-pill {
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      white-space: nowrap;
+    }
+
+    .concept-meta p {
+      margin: 0;
+      font-size: 11.5px;
+      line-height: 1.42;
+      color: var(--page-muted);
+    }
+
+    /* Phone Shell */
+    .phone {
+      width: 393px;
+      height: 800px;
+      border-radius: 36px;
+      background: var(--bg);
+      box-shadow: var(--phone-shadow);
+      border: 6px solid var(--phone-frame);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      position: relative;
+    }
+
+    .phone-topbar {
+      flex-shrink: 0;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 9px 14px 7px;
+    }
+
+    .phone-nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 7px;
+    }
+
+    .phone-back { font-size: 12.5px; font-weight: 600; color: var(--accent); }
+    .phone-title { text-align: center; min-width: 0; }
+    .phone-title strong {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+    .phone-title .live-dot {
+      width: 6px; height: 6px; border-radius: 50%; background: var(--accent); display: inline-block;
+    }
+    .phone-title span {
+      display: block;
+      font-family: var(--mono);
+      font-size: 9.5px;
+      color: var(--ink-muted);
+      max-width: 220px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .phone-spacer { width: 42px; }
+
+    .phone-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .key-pills { display: flex; gap: 4px; }
+    .key-pill {
+      font-family: var(--mono);
+      font-size: 9.5px;
+      padding: 2px 5.5px;
+      border-radius: 5px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface-subtle);
+      color: var(--ink-secondary);
+    }
+    .key-pill.danger {
+      color: #dc2626;
+      background: rgba(220, 38, 38, 0.08);
+      border-color: rgba(220, 38, 38, 0.22);
+    }
+    .mode-pill {
+      display: inline-flex;
+      padding: 2px;
+      border-radius: 999px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface-subtle);
+      font-size: 10px;
+      font-weight: 650;
+    }
+    .mode-pill span { padding: 2px 7px; border-radius: 999px; color: var(--ink-muted); }
+    .mode-pill span.on {
+      background: var(--surface);
+      color: var(--accent);
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.12);
+    }
+
+    /* Scrollable Prism canvas — ALL MONOSPACE, compact */
+    .phone-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 8px 10px 14px;
+      font-family: var(--mono);
+      font-size: 11px;
+      line-height: 1.42;
+      color: var(--ink);
+      -webkit-overflow-scrolling: touch;
+      background: var(--bg);
+    }
+
+    /* Docked bottom status & composer */
+    .phone-dock {
+      flex-shrink: 0;
+      background: var(--surface);
+      border-top: 1px solid var(--border-strong);
+      padding: 5px 10px 9px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .status-line {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: var(--mono);
+      font-size: 9px;
+      color: var(--ink-muted);
+      gap: 6px;
+    }
+    .status-left, .status-right { display: flex; align-items: center; gap: 5px; min-width: 0; }
+    .status-badge {
+      padding: 0 4px;
+      border-radius: 3px;
+      background: var(--tool-live-bg);
+      color: var(--tool-live);
+      font-weight: 700;
+    }
+    .composer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 7px 6px 10px;
+      border-radius: 12px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface-subtle);
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--ink-faint);
+    }
+    .send-btn {
+      width: 22px; height: 22px; border-radius: 7px;
+      background: var(--accent-soft); color: var(--accent);
+      display: grid; place-items: center; font-weight: 700; font-size: 11px;
+    }
+
+    /* Helpers */
+    .mono-link { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+    .dot {
+      width: 5px; height: 5px; border-radius: 50%; flex-shrink: 0; display: inline-block;
+      margin-top: 4px;
+    }
+    .dot-run { background: var(--tool-run-dot); }
+    .dot-read { background: var(--tool-read-dot); }
+    .dot-live {
+      background: var(--tool-live-dot);
+      box-shadow: 0 0 0 2.5px var(--tool-live-bg);
+      animation: pulse 1.8s infinite;
+    }
+    @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
+
+    /* Global clamp modes */
+    .clamp-text {
+      display: -webkit-box;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      word-break: break-word;
+    }
+    body[data-clamp="1"] .clamp-text { -webkit-line-clamp: 1; }
+    body[data-clamp="2"] .clamp-text { -webkit-line-clamp: 2; }
+    body[data-clamp="0"] .clamp-text { -webkit-line-clamp: unset; display: block; }
+
+    .expanded .clamp-text,
+    .expanded > .clamp-text {
+      -webkit-line-clamp: unset !important;
+      display: block !important;
+      white-space: pre-wrap !important;
+      overflow: visible !important;
+    }
+
+    /* Compact Diff & Checklist */
+    .diff-box {
+      border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      background: var(--ledger-bg);
+      overflow: hidden;
+      font-size: 9.5px;
+      line-height: 1.38;
+      margin-top: 2px;
+    }
+    .diff-head {
+      padding: 3px 7px;
+      border-bottom: 1px solid var(--border);
+      color: var(--ink-secondary);
+      font-weight: 600;
+      display: flex;
+      justify-content: space-between;
+      background: var(--surface-subtle);
+    }
+    .diff-line { padding: 1px 7px; white-space: pre-wrap; word-break: break-all; }
+    .diff-line.add { background: var(--diff-add-bg); color: var(--diff-add-ink); font-weight: 500; }
+    .diff-line.del { background: var(--diff-del-bg); color: var(--diff-del-ink); }
+    .diff-line.ctx { color: var(--ink-muted); }
+
+    .check-list {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      font-size: 10px;
+      line-height: 1.36;
+      padding: 4px 7px;
+      border-radius: 6px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+    }
+    .check-row { display: flex; gap: 5px; align-items: baseline; }
+    .check-done { color: var(--tool-live); }
+    .check-active { color: var(--accent); font-weight: 700; }
+    .check-pending { color: var(--ink-faint); }
+
+    /* =====================================================================
+       SHARED DIRECTION A COMPACT BASE
+       ===================================================================== */
+    .strata {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    body[data-density="ultra"] .phone-body { padding: 6px 9px 12px; }
+    body[data-density="ultra"] .strata { gap: 4px; }
+
+    .strata-step {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    body[data-density="ultra"] .strata-step { gap: 3px; }
+
+    /* Assistant prose — crisp primary reading voice */
+    .s-prose {
+      font-size: 11px;
+      line-height: 1.42;
+      font-weight: 500;
+      color: var(--ink);
+      padding: 1px 2px;
+    }
+    body[data-density="ultra"] .s-prose { font-size: 10.5px; line-height: 1.36; }
+
+    /* Earlier-turn prose slightly muted so current turn pops even harder */
+    .s-prose.prior {
+      color: var(--ink-secondary);
+      font-weight: 450;
+      opacity: 0.88;
+    }
+
+    /* Live bar */
+    .s-live {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 4px 8px;
+      border-radius: 6px;
+      background: var(--tool-live-bg);
+      border: 1px solid var(--tool-live-border);
+      font-size: 10px;
+      font-weight: 650;
+      color: var(--tool-live);
+    }
+    .s-live-left {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+    .s-live-left .dot { margin-top: 0; }
+    .s-live-text {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .s-live-time {
+      font-variant-numeric: tabular-nums;
+      font-size: 9.5px;
+      flex-shrink: 0;
+    }
+
+    /* =====================================================================
+       FULL-BLEED USER INPUT DIVIDERS (edge-to-edge top/bottom split)
+       ===================================================================== */
+    .bleed-turn {
+      margin: 4px -10px;
+      padding: 7px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      position: relative;
+    }
+    body[data-density="ultra"] .bleed-turn {
+      margin: 3px -9px;
+      padding: 5px 9px;
+    }
+
+    .bleed-turn-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 8.5px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
+
+    .bleed-turn-body {
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      font-size: 11px;
+      line-height: 1.38;
+      font-weight: 650;
+    }
+    body[data-density="ultra"] .bleed-turn-body { font-size: 10.5px; line-height: 1.32; }
+
+    /* Variant 1: Inverted Solid Ink Band (A1 & A4) */
+    .bleed-inverted {
+      background: var(--bleed-dark-bg);
+      color: var(--bleed-dark-ink);
+      border-top: 1px solid var(--border-strong);
+      border-bottom: 1px solid var(--border-strong);
+    }
+    .bleed-inverted .bleed-turn-top { color: var(--bleed-dark-meta); }
+    .bleed-inverted .bleed-caret { color: var(--bleed-dark-caret); font-weight: 800; }
+
+    /* Variant 2: Electric Saturated Blue Band (A2) */
+    .bleed-electric {
+      background: var(--bleed-blue-bg);
+      color: var(--bleed-blue-ink);
+    }
+    .bleed-electric .bleed-turn-top { color: var(--bleed-blue-meta); }
+    .bleed-electric .bleed-caret { color: var(--bleed-blue-caret); font-weight: 800; }
+
+    /* Variant 3: Double-Ruled Architectural Slab (A3) */
+    .bleed-slab {
+      background: var(--bleed-slab-bg);
+      color: var(--bleed-slab-ink);
+      border-top: 2px solid var(--bleed-slab-rule);
+      border-bottom: 1.5px solid var(--bleed-slab-rule);
+    }
+    .bleed-slab .bleed-turn-top { color: var(--bleed-slab-meta); }
+    .bleed-slab .bleed-caret { color: var(--bleed-slab-rule); font-weight: 800; }
+
+    /* Single-line ultra-compact bleed option (used in A2) */
+    .bleed-single {
+      flex-direction: row;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .bleed-single .bleed-tag {
+      font-size: 8.5px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      opacity: 0.72;
+      flex-shrink: 0;
+    }
+
+    /* =====================================================================
+       A1: CRISP STRATA (Inverted Bleed + High-Contrast Thought + Recessed Ledger)
+       ===================================================================== */
+    .a1 .t-box {
+      padding: 5px 8px;
+      border-radius: 7px;
+      background: var(--thought-bg);
+      border: 1px solid var(--thought-border);
+      cursor: pointer;
+    }
+    body[data-density="ultra"] .a1 .t-box { padding: 4px 7px; }
+
+    .a1 .t-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 2px;
+      font-size: 9px;
+      font-weight: 750;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--thought-label);
+    }
+    .a1 .t-time {
+      font-variant-numeric: tabular-nums;
+      padding: 0 5px;
+      border-radius: 4px;
+      background: var(--thought-pill-bg);
+      border: 1px solid var(--thought-border);
+      color: var(--thought-ink);
+      font-size: 9px;
+      font-weight: 700;
+      letter-spacing: 0;
+      text-transform: none;
+    }
+    .a1 .t-body {
+      font-size: 10.5px;
+      line-height: 1.38;
+      color: var(--thought-ink);
+    }
+    body[data-density="ultra"] .a1 .t-body { font-size: 10px; line-height: 1.32; }
+
+    /* Deeply recessed compact ledger */
+    .a1 .l-box,
+    .a2 .l-box {
+      border-radius: 6px;
+      background: var(--ledger-bg);
+      border: 1px solid var(--ledger-border);
+      padding: 2px 6px;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .l-row {
+      display: grid;
+      grid-template-columns: 6px auto minmax(0, 1fr) auto;
+      align-items: start;
+      gap: 5px;
+      padding: 2.5px 1px;
+      font-size: 9.5px;
+      line-height: 1.32;
+      cursor: pointer;
+    }
+    body[data-density="ultra"] .l-row { padding: 1.5px 1px; font-size: 9px; line-height: 1.26; }
+
+    .l-row + .l-row { border-top: 1px solid var(--ledger-row-div); }
+    .l-verb { font-weight: 750; white-space: nowrap; }
+    .l-verb.run { color: var(--tool-run); }
+    .l-verb.read { color: var(--tool-read); }
+    .l-verb.live { color: var(--tool-live); }
+    .l-cmd { color: var(--ledger-cmd); min-width: 0; }
+    .l-meta {
+      font-size: 8.5px;
+      font-weight: 600;
+      color: var(--ink-faint);
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+      padding-left: 3px;
+    }
+
+    /* =====================================================================
+       A2: RAZOR COMPACT (Electric Bleed + Inline Thought Pill — Max Density)
+       ===================================================================== */
+    .a2 .t-inline {
+      padding: 5px 7px;
+      border-radius: 6px;
+      background: var(--thought-bg);
+      border: 1px solid var(--thought-border);
+      font-size: 10.5px;
+      line-height: 1.36;
+      color: var(--thought-ink);
+      cursor: pointer;
+    }
+    body[data-density="ultra"] .a2 .t-inline { padding: 3.5px 6px; font-size: 10px; line-height: 1.3; }
+
+    .a2 .t-inline-badge {
+      display: inline-block;
+      font-size: 8.5px;
+      font-weight: 800;
+      font-variant-numeric: tabular-nums;
+      letter-spacing: 0.03em;
+      padding: 0.5px 5px;
+      margin-right: 5px;
+      border-radius: 4px;
+      background: var(--thought-label);
+      color: #ffffff;
+      vertical-align: 0.5px;
+    }
+    html[data-theme="dark"] .a2 .t-inline-badge {
+      background: var(--thought-label);
+      color: #091326;
+    }
+
+    /* Prose with crisp hairline top separator inside steps */
+    .a2 .s-prose-step {
+      padding: 3px 2px 1px;
+      font-size: 11px;
+      line-height: 1.38;
+      font-weight: 550;
+      color: var(--ink);
+    }
+    body[data-density="ultra"] .a2 .s-prose-step { font-size: 10.5px; line-height: 1.32; }
+
+    /* =====================================================================
+       A3: DARK-WELL TOOLS (Bright Paper + Cool Thought + Sunken Dark Console)
+       ===================================================================== */
+    .a3 .t-box {
+      padding: 5px 8px;
+      border-radius: 6px;
+      background: var(--thought-bg);
+      border: 1px solid var(--thought-border);
+      font-size: 10.5px;
+      line-height: 1.36;
+      color: var(--thought-ink);
+      cursor: pointer;
+    }
+    body[data-density="ultra"] .a3 .t-box { padding: 4px 7px; font-size: 10px; line-height: 1.3; }
+
+    .a3 .t-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 8.5px;
+      font-weight: 750;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--thought-label);
+      background: var(--thought-pill-bg);
+      border: 1px solid var(--thought-border);
+      padding: 0 5px;
+      border-radius: 4px;
+      margin-right: 5px;
+      vertical-align: 0.5px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Sunken dark terminal slit — huge contrast against bright prose & blue thoughts */
+    .a3 .well {
+      border-radius: 6px;
+      background: var(--well-bg);
+      border: 1px solid var(--well-border);
+      padding: 2.5px 7px;
+      display: flex;
+      flex-direction: column;
+      box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.35);
+    }
+    .a3 .well .l-row + .l-row { border-top: 1px solid var(--well-div); }
+    .a3 .well .l-verb.run { color: var(--well-run); }
+    .a3 .well .l-verb.read { color: var(--well-read); }
+    .a3 .well .l-verb.live { color: var(--well-live); }
+    .a3 .well .l-cmd { color: var(--well-cmd); }
+    .a3 .well .l-meta { color: var(--well-meta); }
+
+    .a3 .diff-box {
+      background: var(--well-bg);
+      border-color: var(--well-border);
+    }
+    .a3 .diff-head {
+      background: rgba(255, 255, 255, 0.04);
+      border-bottom-color: var(--well-div);
+      color: #94a3b8;
+    }
+    .a3 .diff-line.ctx { color: #94a3b8; }
+    .a3 .diff-line.add { background: rgba(16, 185, 129, 0.18); color: #6ee7b7; }
+    .a3 .diff-line.del { background: rgba(248, 113, 113, 0.16); color: #fca5a5; }
+
+    /* =====================================================================
+       A4: FULL-BLEED BANDS (Every stratum spans edge-to-edge cleanly)
+       ===================================================================== */
+    .a4 { gap: 0; }
+    .a4 .strata-step { gap: 0; }
+
+    .a4 .band-prose {
+      margin: 0 -10px;
+      padding: 6px 11px;
+      background: var(--bg);
+      font-size: 11px;
+      line-height: 1.4;
+      font-weight: 400;
+      color: var(--ink);
+    }
+    body[data-density="ultra"] .a4 .band-prose { margin: 0 -9px; padding: 4.5px 10px; font-size: 10.5px; line-height: 1.34; }
+    .a4 .band-prose.prior { color: var(--ink-secondary); font-weight: 400; }
+
+    .a4 .band-thought {
+      margin: 0 -10px;
+      padding: 5px 11px;
+      background: var(--thought-bg);
+      border-top: 1px solid var(--thought-border);
+      font-size: 10.5px;
+      line-height: 1.36;
+      color: var(--thought-ink);
+      cursor: pointer;
+    }
+    body[data-density="ultra"] .a4 .band-thought { margin: 0 -9px; padding: 4px 10px; font-size: 10px; line-height: 1.3; }
+
+    .a4 .band-thought-pill {
+      display: inline-block;
+      font-size: 8.5px;
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+      color: var(--thought-label);
+      background: var(--thought-pill-bg);
+      border: 1px solid var(--thought-border);
+      border-radius: 4px;
+      padding: 0 4.5px;
+      margin-right: 5px;
+    }
+
+    .a4 .band-ledger {
+      margin: 0 -10px;
+      padding: 2px 11px;
+      background: var(--ledger-bg);
+      border-top: 1px solid var(--ledger-border);
+      border-bottom: 1px solid var(--ledger-border);
+      display: flex;
+      flex-direction: column;
+    }
+    body[data-density="ultra"] .a4 .band-ledger { margin: 0 -9px; padding: 1.5px 10px; }
+
+    .a4 .band-live {
+      margin: 0 -10px;
+      padding: 4.5px 11px;
+      background: var(--tool-live-bg);
+      border-bottom: 1px solid var(--tool-live-border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 10px;
+      font-weight: 400;
+      color: var(--tool-live);
+    }
+    body[data-density="ultra"] .a4 .band-live { margin: 0 -9px; padding: 3.5px 10px; }
+
+    .a4 .bleed-turn { margin: 0 -10px; }
+    .a4 .bleed-turn-top { font-weight: 500; }
+    .a4 .bleed-turn-body { font-weight: 400; }
+    .a4 .bleed-caret { font-weight: 500; }
+    .a4 .l-verb { font-weight: 500; }
+    body[data-density="ultra"] .a4 .bleed-turn { margin: 0 -9px; }
+
+    /* Step divider line between consecutive steps in A1/A2/A3 */
+    .step-rule {
+      height: 1px;
+      background: var(--border);
+      margin: 1px 0;
+    }
+
+    /* Folded burst summary button (optional comparison toggle) */
+    .fold-pill {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 2.5px 1px;
+      font-size: 9.5px;
+      font-weight: 600;
+      color: var(--ink-muted);
+      cursor: pointer;
+    }
+    .a3 .well .fold-pill { color: #94a3b8; }
+    .fold-pill-left { display: flex; align-items: center; gap: 5px; min-width: 0; }
+    .fold-pill-left span:last-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .fold-rows { display: flex; flex-direction: column; }
+    .is-folded .fold-rows { display: none; }
+    .is-folded .fold-caret::before { content: "▸"; }
+    .fold-caret::before { content: "▾"; }
+  </style>
+</head>
+<body data-clamp="1" data-density="compact" data-fold="open">
+  <header class="workbench-bar">
+    <div class="brand">
+      <h1>
+        Direction A — High-Contrast &amp; Compact Refinements
+        <span class="brand-tag">ALL MONOSPACE · FULL-BLEED TURNS</span>
+      </h1>
+      <p>Four calibrations of Direction A: stronger tonal contrast between Prose / Thought / Tools, tighter vertical density, and edge-to-edge user turn breaks.</p>
+    </div>
+
+    <div class="controls">
+      <div class="control-group" role="group" aria-label="Sample">
+        <span class="control-label">Sample</span>
+        <button class="ctrl-btn active" data-sample="makerworld">3D Print</button>
+        <button class="ctrl-btn" data-sample="coding">Code + Diff</button>
+      </div>
+
+      <div class="control-group" role="group" aria-label="Density">
+        <span class="control-label">Density</span>
+        <button class="ctrl-btn active" data-density-btn="compact">Compact</button>
+        <button class="ctrl-btn" data-density-btn="ultra">Ultra</button>
+      </div>
+
+      <div class="control-group" role="group" aria-label="Tool cap">
+        <span class="control-label">Tools</span>
+        <button class="ctrl-btn active" data-clamp-btn="1">1-line</button>
+        <button class="ctrl-btn" data-clamp-btn="2">2-line</button>
+        <button class="ctrl-btn" data-clamp-btn="0">Full</button>
+      </div>
+
+      <div class="control-group" role="group" aria-label="Focus">
+        <span class="control-label">View</span>
+        <button class="ctrl-btn active" data-focus="all">All 4</button>
+        <button class="ctrl-btn" data-focus="a1">A1</button>
+        <button class="ctrl-btn" data-focus="a2">A2</button>
+        <button class="ctrl-btn" data-focus="a3">A3</button>
+        <button class="ctrl-btn" data-focus="a4">A4</button>
+      </div>
+
+      <div class="control-group" role="group" aria-label="Theme">
+        <span class="control-label">Theme</span>
+        <button class="ctrl-btn active" data-theme-btn="light">Light</button>
+        <button class="ctrl-btn" data-theme-btn="dark">Dark</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="hint-strip">
+    <span><strong>Interactive:</strong> tap any clamped tool row to expand/collapse it inline. Try <code>Ultra</code> density and <code>Dark</code> mode to check contrast across both themes.</span>
+  </div>
+
+  <main class="gallery" id="gallery">
+    <!-- A1 -->
+    <section class="concept-card" data-card="a1">
+      <div class="concept-meta">
+        <div class="concept-meta-top">
+          <h2>A1 · Crisp Strata + Inverted Bleed</h2>
+          <span class="concept-pill">Inverted User Band</span>
+        </div>
+        <p>Solid high-contrast inverted user bar slices top/bottom cleanly. Distinct indigo thoughts, deeper recessed slate ledger, pure-white prose.</p>
+      </div>
+      <div class="phone">
+        <div class="phone-topbar" data-chrome-top></div>
+        <div class="phone-body" id="body-a1"></div>
+        <div class="phone-dock" data-chrome-dock></div>
+      </div>
+    </section>
+
+    <!-- A2 -->
+    <section class="concept-card" data-card="a2">
+      <div class="concept-meta">
+        <div class="concept-meta-top">
+          <h2>A2 · Razor Compact + Inline Thought</h2>
+          <span class="concept-pill">Max Density</span>
+        </div>
+        <p>Full-bleed saturated blue user break + inline duration badge inside thoughts (saves a full line per step so more history fits on one screen).</p>
+      </div>
+      <div class="phone">
+        <div class="phone-topbar" data-chrome-top></div>
+        <div class="phone-body" id="body-a2"></div>
+        <div class="phone-dock" data-chrome-dock></div>
+      </div>
+    </section>
+
+    <!-- A3 -->
+    <section class="concept-card" data-card="a3">
+      <div class="concept-meta">
+        <div class="concept-meta-top">
+          <h2>A3 · Dark-Well Console + Ruled Bleed</h2>
+          <span class="concept-pill">Max Contrast</span>
+        </div>
+        <p>Strongest prismatic split: bright prose, cool blue thoughts, and literal sunken dark terminal slits for <code>Ran</code>/<code>Explored</code> even in Light mode.</p>
+      </div>
+      <div class="phone">
+        <div class="phone-topbar" data-chrome-top></div>
+        <div class="phone-body" id="body-a3"></div>
+        <div class="phone-dock" data-chrome-dock></div>
+      </div>
+    </section>
+
+    <!-- A4 -->
+    <section class="concept-card" data-card="a4">
+      <div class="concept-meta">
+        <div class="concept-meta-top">
+          <h2>A4 · Full-Bleed Strata (Zero Cards)</h2>
+          <span class="concept-pill">Edge-to-Edge Bands</span>
+        </div>
+        <p>Every plane bleeds full width with crisp hairlines — zero inner horizontal margins wasted, inverted user divider, ultra-clean mobile scanning.</p>
+      </div>
+      <div class="phone">
+        <div class="phone-topbar" data-chrome-top></div>
+        <div class="phone-body" id="body-a4"></div>
+        <div class="phone-dock" data-chrome-dock></div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const SAMPLES = {
+      makerworld: {
+        title: "3d printing",
+        subtitle: "what are soem ideas for things we can build...",
+        statusModel: "Neon",
+        statusPath: ".../3dModeling/output",
+        statusBranch: "main",
+        statusCtx: "15%",
+        statusTok: "88%",
+        priorProse: [
+          "Awesome — MakerWorld accepted your Bambu Studio drain_dome_v4.3mf, finished cloud slicing, and created your draft (ID 11006385 at https://makerworld.com/en/my/creator-center/upload/11006385/info)!",
+          "A Cloudflare security verification popped up on Step 2 (Model Information), so I've handed off the ego lite window to you. Complete that check and reply \"ready\" — I'll fill title, category, tags, description + flow table, upload photos, and save as Draft."
+        ],
+        prompt: "hmm nothing was uploaded and i don't see the veirfication ca  try agina",
+        promptMeta: "YOU · 10:22",
+        steps: [
+          {
+            thoughtTime: "1m 28s",
+            thought: "Identified the active dialog submission target for the 4:3 web cover. Proceeding to execute the confirmation and push the real-photo gallery set.",
+            tools: [
+              { kind: "run", verb: "Ran", cmd: "ego-browser nodejs -e 'const entry = (await listTaskSpaces()).find((s) => s.id === 4); const task = entry?.ownership === \"agent\" ? entry : null; await task.page(\"p1\").click(\".confirm-cover\");'", meta: "1.4s" },
+              { kind: "read", verb: "Explored", cmd: "1 file · output.txt", meta: "42L" },
+              { kind: "run", verb: "Ran ×3", cmd: "magick /Users/davidj/3dModeling/cover_4x3.jpg -resize 1600x1200 · ego-browser nodejs -e 'uploadGallery([...])' ×2", meta: "3 cmds" }
+            ],
+            prose: "Uploading the 4:3 and 3:4 real-photo covers, gallery real photos, and the cutaway technical diagram + CAD views to Step 2 (Model Information) now."
+          },
+          {
+            thoughtTime: "28.0s",
+            thought: "Initial assertion of complete asset upload conflicts with the media counter showing four of sixteen slots filled; retrying form metadata fields first.",
+            tools: [
+              { kind: "run", verb: "Ran", cmd: "ego-browser nodejs -e 'const task = await taskSpace(4); const page = task.page(\"p1\"); // 1. Model name, category, description, 10 search tags'", meta: "2.1s" }
+            ],
+            prose: "Filling in the title, Bathroom category, formatted description (hydrostatic flow table + 100% solid anti-float/mold-free PETG specs), and 10 search tags, then saving the draft."
+          },
+          {
+            thoughtTime: "57.6s",
+            thought: "Categorization points to \"Other House Models\" under the household group for bathroom and plumbing accessories. Submitting final draft save.",
+            tools: [
+              { kind: "run", verb: "Ran ×3", cmd: "ego-browser nodejs -e 'selectCategory(\"Other House Models\")' · setTags(10) · verifyMediaSlots()", meta: "3 cmds" },
+              { kind: "live", verb: "Running", cmd: "ego-browser nodejs -e 'const task = await taskSpace(4); const page = task.page(\"p1\"); await page.click(\"button.save-draft\");'", meta: "4s" }
+            ],
+            liveStatus: "Running command · saving MakerWorld draft",
+            liveTime: "4s"
+          }
+        ]
+      },
+
+      coding: {
+        title: "cmux",
+        subtitle: "fix initial terminal attach latency on reconnect",
+        statusModel: "Carbon",
+        statusPath: ".../GitHub/cmux",
+        statusBranch: "main",
+        statusCtx: "31%",
+        statusTok: "74%",
+        priorProse: [
+          "Root cause confirmed: POST /api/events/select returns before the first screen frame arrives, and background pane probes serialize on the Unix socket behind slow workspaces."
+        ],
+        prompt: "ok go ahead and ship the inline screen + select priority fix",
+        promptMeta: "YOU · 10:14",
+        steps: [
+          {
+            thoughtTime: "18.4s",
+            thought: "Inline the first screen and TermPrism frame directly inside POST /api/events/select with a tight budget so the client paints on the select round-trip instead of waiting for SSE.",
+            tools: [
+              { kind: "read", verb: "Read", cmd: "src/server.ts:410-520 · public/app.js:3820-3960", meta: "2 files" },
+              { kind: "run", verb: "Edited", cmd: "src/server.ts · public/app.js · src/cmux.ts", meta: "+94 -18" }
+            ],
+            diff: {
+              file: "src/server.ts",
+              stat: "+14 -3",
+              lines: [
+                { t: "ctx", s: " const sub = registerSelection(client, surfaceId);" },
+                { t: "del", s: "-return res.json({ ok: true, seq });" },
+                { t: "add", s: "+const screen = await raceBudget(captureScreen(sub), 1200);" },
+                { t: "add", s: "+const prismFrame = screen ? await raceBudget(runPrism(screen), 350) : null;" },
+                { t: "add", s: "+return res.json({ ok: true, seq, screen, prismFrame });" }
+              ]
+            },
+            prose: "Wired inline screen + Prism frame racing into /api/events/select and added a 2.5s interactive priority window so background probes yield."
+          },
+          {
+            thoughtTime: "11.2s",
+            thought: "Running full unit and protocol regression suite, including new tests for inline attach and stale-hash Prism delivery.",
+            tools: [
+              { kind: "run", verb: "Ran", cmd: "node --check public/app.js && node --check public/sw.js", meta: "0.2s" },
+              { kind: "live", verb: "Running", cmd: "npm test -- tests/perf-and-protocol.test.ts tests/cmux.test.ts", meta: "3s" }
+            ],
+            checklist: [
+              { state: "done", text: "Inline screen + Prism frame in select response" },
+              { state: "done", text: "Negative-cache pane.list misses (4s–5s)" },
+              { state: "active", text: "Verify 53/53 test suite passes" }
+            ],
+            liveStatus: "Running npm test · 51/53 passing",
+            liveTime: "3s"
+          }
+        ]
+      }
+    };
+
+    function esc(s) {
+      return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;" }[c]));
+    }
+
+    function linkify(text) {
+      return esc(text).replace(/(https?:\/\/[^\s)]+)/g, '<span class="mono-link">$1</span>');
+    }
+
+    function renderChrome(sample) {
+      const topHtml = `
+        <div class="phone-nav">
+          <span class="phone-back">‹ Team</span>
+          <div class="phone-title">
+            <strong><span class="live-dot"></span>${esc(sample.title)}</strong>
+            <span>${esc(sample.subtitle)}</span>
+          </div>
+          <span class="phone-spacer"></span>
+        </div>
+        <div class="phone-toolbar">
+          <div class="key-pills">
+            <span class="key-pill">Enter</span>
+            <span class="key-pill">Esc</span>
+            <span class="key-pill danger">^C</span>
+            <span class="key-pill">Tab</span>
+            <span class="key-pill">↑</span>
+            <span class="key-pill">↓</span>
+          </div>
+          <div class="mode-pill">
+            <span>Classic</span>
+            <span class="on">Prism</span>
+          </div>
+        </div>
+      `;
+      const dockHtml = `
+        <div class="status-line">
+          <div class="status-left">
+            <span>◆ ${esc(sample.statusModel)}</span>
+            <span class="status-badge">auto</span>
+            <span>${esc(sample.statusPath)}</span>
+          </div>
+          <div class="status-right">
+            <span>${esc(sample.statusBranch)}</span>
+            <span>${esc(sample.statusCtx)}</span>
+            <span>● ${esc(sample.statusTok)}</span>
+          </div>
+        </div>
+        <div class="composer">
+          <span>&gt; Message ${esc(sample.title)}…</span>
+          <span class="send-btn">↑</span>
+        </div>
+      `;
+      document.querySelectorAll('[data-chrome-top]').forEach(el => el.innerHTML = topHtml);
+      document.querySelectorAll('[data-chrome-dock]').forEach(el => el.innerHTML = dockHtml);
+    }
+
+    function renderDiff(diff) {
+      if (!diff) return "";
+      return `
+        <div class="diff-box">
+          <div class="diff-head"><span>${esc(diff.file)}</span><span>${esc(diff.stat)}</span></div>
+          ${diff.lines.map(l => `<div class="diff-line ${l.t}">${esc(l.s)}</div>`).join("")}
+        </div>
+      `;
+    }
+
+    function renderChecklist(items) {
+      if (!items) return "";
+      return `
+        <div class="check-list">
+          ${items.map(it => {
+            const sym = it.state === "done" ? "✓" : it.state === "active" ? "▸" : "○";
+            return `<div class="check-row check-${it.state}"><span>${sym}</span><span>${esc(it.text)}</span></div>`;
+          }).join("")}
+        </div>
+      `;
+    }
+
+    function renderToolRows(tools) {
+      return tools.map(t => {
+        const dotClass = t.kind === "read" ? "dot-read" : t.kind === "live" ? "dot-live" : "dot-run";
+        return `
+          <div class="l-row" data-toggle>
+            <span class="dot ${dotClass}"></span>
+            <span class="l-verb ${t.kind}">${esc(t.verb)}</span>
+            <span class="l-cmd clamp-text">${esc(t.cmd)}</span>
+            <span class="l-meta">${esc(t.meta)}</span>
+          </div>
+        `;
+      }).join("");
+    }
+
+    /* A1 — Crisp Strata + Inverted Bleed */
+    function renderA1(sample) {
+      const prior = sample.priorProse.map(p => `<div class="s-prose prior">${linkify(p)}</div>`).join("");
+      const prompt = `
+        <div class="bleed-turn bleed-inverted">
+          <div class="bleed-turn-top">
+            <span>USER INPUT</span>
+            <span>${esc(sample.promptMeta)}</span>
+          </div>
+          <div class="bleed-turn-body">
+            <span class="bleed-caret">&gt;</span>
+            <span>${esc(sample.prompt)}</span>
+          </div>
+        </div>
+      `;
+      const steps = sample.steps.map((st, idx) => `
+        ${idx > 0 ? '<div class="step-rule"></div>' : ''}
+        <div class="strata-step">
+          <div class="t-box">
+            <div class="t-head">
+              <span>○ THOUGHT</span>
+              <span class="t-time">${esc(st.thoughtTime)}</span>
+            </div>
+            <div class="t-body">${esc(st.thought)}</div>
+          </div>
+          <div class="l-box">${renderToolRows(st.tools)}</div>
+          ${renderDiff(st.diff)}
+          ${renderChecklist(st.checklist)}
+          ${st.prose ? `<div class="s-prose">${linkify(st.prose)}</div>` : ""}
+          ${st.liveStatus ? `
+            <div class="s-live">
+              <div class="s-live-left"><span class="dot dot-live"></span><span class="s-live-text">${esc(st.liveStatus)}</span></div>
+              <span class="s-live-time">${esc(st.liveTime)}</span>
+            </div>` : ""}
+        </div>
+      `).join("");
+      return `<div class="strata a1">${prior}${prompt}${steps}</div>`;
+    }
+
+    /* A2 — Razor Compact + Electric Bleed + Inline Thought Badge */
+    function renderA2(sample) {
+      const prior = sample.priorProse.map(p => `<div class="s-prose prior">${linkify(p)}</div>`).join("");
+      const prompt = `
+        <div class="bleed-turn bleed-electric bleed-single">
+          <div class="bleed-turn-body">
+            <span class="bleed-caret">&gt;</span>
+            <span>${esc(sample.prompt)}</span>
+          </div>
+          <span class="bleed-tag">YOU</span>
+        </div>
+      `;
+      const steps = sample.steps.map((st, idx) => `
+        ${idx > 0 ? '<div class="step-rule"></div>' : ''}
+        <div class="strata-step">
+          <div class="t-inline">
+            <span class="t-inline-badge">○ ${esc(st.thoughtTime)}</span>${esc(st.thought)}
+          </div>
+          <div class="l-box">${renderToolRows(st.tools)}</div>
+          ${renderDiff(st.diff)}
+          ${renderChecklist(st.checklist)}
+          ${st.prose ? `<div class="s-prose-step">${linkify(st.prose)}</div>` : ""}
+          ${st.liveStatus ? `
+            <div class="s-live">
+              <div class="s-live-left"><span class="dot dot-live"></span><span class="s-live-text">${esc(st.liveStatus)}</span></div>
+              <span class="s-live-time">${esc(st.liveTime)}</span>
+            </div>` : ""}
+        </div>
+      `).join("");
+      return `<div class="strata a2">${prior}${prompt}${steps}</div>`;
+    }
+
+    /* A3 — Dark-Well Console + Ruled Bleed */
+    function renderA3(sample) {
+      const prior = sample.priorProse.map(p => `<div class="s-prose prior">${linkify(p)}</div>`).join("");
+      const prompt = `
+        <div class="bleed-turn bleed-slab">
+          <div class="bleed-turn-top">
+            <span>PROMPT</span>
+            <span>${esc(sample.promptMeta)}</span>
+          </div>
+          <div class="bleed-turn-body">
+            <span class="bleed-caret">&gt;</span>
+            <span>${esc(sample.prompt)}</span>
+          </div>
+        </div>
+      `;
+      const steps = sample.steps.map((st, idx) => `
+        ${idx > 0 ? '<div class="step-rule"></div>' : ''}
+        <div class="strata-step">
+          <div class="t-box">
+            <span class="t-tag">○ ${esc(st.thoughtTime)}</span>${esc(st.thought)}
+          </div>
+          <div class="well">${renderToolRows(st.tools)}</div>
+          ${renderDiff(st.diff)}
+          ${renderChecklist(st.checklist)}
+          ${st.prose ? `<div class="s-prose">${linkify(st.prose)}</div>` : ""}
+          ${st.liveStatus ? `
+            <div class="s-live">
+              <div class="s-live-left"><span class="dot dot-live"></span><span class="s-live-text">${esc(st.liveStatus)}</span></div>
+              <span class="s-live-time">${esc(st.liveTime)}</span>
+            </div>` : ""}
+        </div>
+      `).join("");
+      return `<div class="strata a3">${prior}${prompt}${steps}</div>`;
+    }
+
+    /* A4 — Full-Bleed Strata (Zero Cards) */
+    function renderA4(sample) {
+      const prior = `<div class="band-prose prior">${sample.priorProse.map(p => `<div>${linkify(p)}</div>`).join('<div style="height:5px"></div>')}</div>`;
+      const prompt = `
+        <div class="bleed-turn bleed-inverted">
+          <div class="bleed-turn-top">
+            <span>USER TURN</span>
+            <span>${esc(sample.promptMeta)}</span>
+          </div>
+          <div class="bleed-turn-body">
+            <span class="bleed-caret">&gt;</span>
+            <span>${esc(sample.prompt)}</span>
+          </div>
+        </div>
+      `;
+      const steps = sample.steps.map(st => `
+        <div class="strata-step">
+          <div class="band-thought">
+            <span class="band-thought-pill">○ ${esc(st.thoughtTime)}</span>${esc(st.thought)}
+          </div>
+          <div class="band-ledger">${renderToolRows(st.tools)}</div>
+          ${st.diff ? `<div class="band-prose">${renderDiff(st.diff)}</div>` : ""}
+          ${st.checklist ? `<div class="band-prose">${renderChecklist(st.checklist)}</div>` : ""}
+          ${st.prose ? `<div class="band-prose">${linkify(st.prose)}</div>` : ""}
+          ${st.liveStatus ? `
+            <div class="band-live">
+              <div class="s-live-left"><span class="dot dot-live"></span><span class="s-live-text">${esc(st.liveStatus)}</span></div>
+              <span class="s-live-time">${esc(st.liveTime)}</span>
+            </div>` : ""}
+        </div>
+      `).join("");
+      return `<div class="strata a4">${prior}${prompt}${steps}</div>`;
+    }
+
+    function renderAll(sampleKey) {
+      const sample = SAMPLES[sampleKey];
+      renderChrome(sample);
+      document.getElementById('body-a1').innerHTML = renderA1(sample);
+      document.getElementById('body-a2').innerHTML = renderA2(sample);
+      document.getElementById('body-a3').innerHTML = renderA3(sample);
+      document.getElementById('body-a4').innerHTML = renderA4(sample);
+    }
+
+    // Tap-to-expand tool rows
+    document.addEventListener('click', (e) => {
+      const row = e.target.closest('[data-toggle]');
+      if (row) row.classList.toggle('expanded');
+    });
+
+    // Workbench controls
+    document.querySelectorAll('[data-sample]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('[data-sample]').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        renderAll(btn.dataset.sample);
+      });
+    });
+
+    document.querySelectorAll('[data-density-btn]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('[data-density-btn]').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        document.body.setAttribute('data-density', btn.dataset.densityBtn);
+      });
+    });
+
+    document.querySelectorAll('[data-clamp-btn]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('[data-clamp-btn]').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        document.body.setAttribute('data-clamp', btn.dataset.clampBtn);
+      });
+    });
+
+    document.querySelectorAll('[data-theme-btn]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('[data-theme-btn]').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        document.documentElement.setAttribute('data-theme', btn.dataset.themeBtn);
+      });
+    });
+
+    document.querySelectorAll('[data-focus]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('[data-focus]').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        const target = btn.dataset.focus;
+        const gallery = document.getElementById('gallery');
+        gallery.classList.toggle('focus-mode', target !== 'all');
+        document.querySelectorAll('[data-card]').forEach(card => {
+          card.classList.toggle('hidden', target !== 'all' && card.dataset.card !== target);
+        });
+      });
+    });
+
+    renderAll('makerworld');
+  </script>
+</body>
+</html>

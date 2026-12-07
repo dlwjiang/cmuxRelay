@@ -1,6 +1,6 @@
 const $ = (id) => document.getElementById(id);
 
-const UI_VERSION = 'v35';
+const UI_VERSION = 'v40';
 const VALID_THEMES = ['light', 'dark'];
 const VALID_RENDER_MODES = ['classic', 'prism'];
 const THEME_COLORS = {
@@ -15,6 +15,7 @@ const surfaceScreenCache = new Map();
 const SURFACE_PRISM_CACHE_MAX = 24;
 const surfacePrismCache = new Map();
 const prismDetailsState = new Map();
+const prismToolExpandState = new Set();
 const SNAPSHOT_CACHE_KEY = 'cmux_last_snapshot_v1';
 const TAB_ID =
   typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -898,7 +899,23 @@ function renderVersionFooter() {
     }
   }
 
-  if (els.deckVersion) {
+  if (els.prismOutput) {
+  els.prismOutput.addEventListener('click', (e) => {
+    if (e.target.closest('a')) return;
+    const sel = window.getSelection();
+    if (sel && sel.toString().trim().length > 0) return;
+    const row = e.target.closest('.tp-tool-row[data-tool-key]');
+    if (!row) return;
+    const key = row.getAttribute('data-tool-key');
+    const expanded = row.classList.toggle('is-expanded');
+    if (key) {
+      if (expanded) prismToolExpandState.add(key);
+      else prismToolExpandState.delete(key);
+    }
+  });
+}
+
+if (els.deckVersion) {
     els.deckVersion.textContent = label;
     els.deckVersion.classList.toggle('is-mismatch', mismatch);
     els.deckVersion.classList.toggle('is-updatable', updatable);
@@ -1964,12 +1981,15 @@ function renderSurfaceHeader() {
         } else {
           const tag = document.createElement('span');
           tag.className = 'surface-pill-tag';
-          tag.textContent = role === 'server' ? 'srv' : 'dir';
+          const isPathTitle = /^(?:~|\.{1,3})?\/[^\s]*$/.test((s.title || '').trim());
+          tag.textContent = role === 'server' ? 'srv' : isPathTitle ? 'dir' : 'sh';
           btn.append(tag);
         }
 
         const label = document.createElement('span');
+        label.className = 'surface-pill-label';
         label.textContent = s.title || s.ref;
+        btn.title = s.title || s.ref;
         btn.append(label);
 
         btn.addEventListener('click', () => {
@@ -3493,12 +3513,69 @@ const TP_MD_CALLOUT_RE = /^\s*>\s*(?:\[![A-Z]+\]|(?:Note|Tip|Important|Warning|C
 const TP_STATUS_FOOTER_RE = /^(?:[>❯›]\s*)?esc\s+to\s+cancel\b/i;
 const TP_INLINE_DIVIDER_RE = /^[─━═┄┅┈┉]{3,}\s+(.+?)(?:\s+[─━═┄┅┈┉]{3,})?$/;
 const TP_INLINE_THOUGHT_RE = /^[○●▸▾]\s*Thought for\s+\d/i;
+const TP_THOUGHT_HEAD_RE = /^[○●▸▾]?\s*Thought(?:\s+for\s+((?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s|\d+[hms]))?(?:\s*([\s\S]*))?$/i;
+const TP_LIVE_SPINNER_RE = /^[\u2800-\u28ff]\s+([\s\S]+)$/;
+const TP_TIP_LINE_RE = /^[└╰]\s*Tip:\s*/i;
+const TP_CTRL_HINT_RE = /\s*\(ctrl\+[a-z0-9]\s+to\s+[^)]+\)\s*$/i;
+const TP_LIVE_VERB_RE = /^(?:Running|Searching|Reading|Viewing|Editing|Writing)\b/i;
 const TP_STEP_HEADER_RE = /^(?:[\u2800-\u28ff◐◑◒◓•●○]\s+)?\d+\s*\/\s*\d+\s+steps?\b/i;
 const TP_CHECKLIST_ITEM_RE = /^(?:(?:[└├│╰╭][─━]?\s*)+)?(✓|✔|☑|✅|●|◉|◐|◑|⏳|🔄|○|◎|☐|□|✗|✘|✕|❌|\[[ xX~-]\])\s+([\s\S]+)$/;
 const TP_COLLAPSED_ACTIONS_RE = /^(?:…|\.{2,3})\s*\d+\s+more\s+(?:actions?|steps?|items?|lines?|files?|tools?|edits?|matches?|results?)\b/i;
 const TP_TOOL_LEAD_BULLET_RE = /^\s*[•●▪◦‣⁃⏺◆◇⚡▶]\s+/;
 const TP_TOOL_VERB_RE = /^((?:Explored|Read|Reading|Searched|Searching|Listed|Viewed|Viewing|Inspected|Checked|Grep|Glob|Find|Found|Ran|Running|Executed|Command|Shell|Bash|Tested|Edited|Editing|Wrote|Writing|Created|Updated|Patched|Added|Saved|Deleted|Removed|Failed)\b(?:\s+\d+\s+[a-zA-Z]+)?)/i;
+const TP_AGENT_TOOL_BULLET_RE = /^\s*[●⏺⚡]\s+((?:Explored|Read|Reading|Searched|Searching|Listed|Viewed|Viewing|Inspected|Checked|Grep|Glob|Find|Found|Ran|Running|Executed|Command|Shell|Bash|Tested|Edited|Editing|Wrote|Writing|Created|Updated|Patched|Added|Saved|Deleted|Removed|Failed)\b([\s\S]*))$/i;
+const TP_TOOL_COUNT_TAIL_RE = /^\s+\d+\s+(?:files?|commands?|cmds?|matches?|results?|lines?|tools?|dirs?|directories|items?|targets?|edits?|checks?|tests?)\b/i;
+const TP_REAL_PATH_EXT_RE = /\.(?:[cm]?[jt]sx?|json|ya?ml|toml|md|mdx|txt|css|scss|less|html?|svg|png|jpe?g|webp|gif|pdf|py|rb|rs|go|java|kt|swift|c|cc|cpp|h|hpp|sh|bash|zsh|sql|env|lock|log|xml|ini|cfg|conf|proto|graphql|wasm|onnx|bin|csv|tsv|stl|3mf|step|obj|glb|usdz)(?::\d+(?::\d+)?)?$/i;
 const TP_ANSI_TONES = new Set(['red', 'green', 'yellow', 'blue', 'magenta', 'cyan']);
+
+function isExplicitAgentToolLine(trimmed, currentRole) {
+  if (!trimmed || TP_INLINE_THOUGHT_RE.test(trimmed)) return false;
+  const m = TP_AGENT_TOOL_BULLET_RE.exec(trimmed);
+  if (!m) return false;
+  if (currentRole === 'thought') return true;
+  const tail = m[2] || '';
+  if (TP_TOOL_COUNT_TAIL_RE.test(tail)) return true;
+  if (/^\s*\(/.test(tail)) return true;
+  if (TP_CTRL_HINT_RE.test(trimmed)) return true;
+  return false;
+}
+
+function isLikelyFilePathSpan(seg) {
+  const s = (seg || '').trim();
+  if (!s || s.length < 3 || /\s/.test(s)) return false;
+  if (/^(?:~\/|\.{1,2}\/|\/[A-Za-z0-9._-])/.test(s)) return true;
+  if (TP_REAL_PATH_EXT_RE.test(s)) return true;
+  const slashes = (s.match(/\//g) || []).length;
+  if (slashes >= 2) return true;
+  // Single slash without file extension (e.g. `touch/mobile`, `and/or`, `anti-float/mold-free`):
+  // treat as path only if the first segment is a common repo root directory.
+  if (slashes === 1) {
+    return /^(?:src|lib|app|apps|packages|pkg|docs|doc|tests?|spec|scripts|public|static|assets|config|components|pages|api|server|client|cmd|internal|vendor|bin|dist|build|tmp|etc|usr|var|opt|home|Users)\//i.test(s);
+  }
+  return false;
+}
+
+function renderSplitPathHtml(seg, extra) {
+  const idx = seg.lastIndexOf('/');
+  if (idx > 0 && idx < seg.length - 1) {
+    const dir = seg.slice(0, idx + 1);
+    const file = seg.slice(idx + 1);
+    return `<code class="tp-span tp-span-path${extra}"><span class="tp-path-dir">${escapeHtml(dir)}</span><span class="tp-path-file">${escapeHtml(file)}</span></code>`;
+  }
+  return `<code class="tp-span tp-span-path${extra}"><span class="tp-path-file">${escapeHtml(seg)}</span></code>`;
+}
+
+function parsePrismThoughtParts(rawText) {
+  const trimmed = typeof rawText === 'string' ? rawText.trim() : '';
+  const m = TP_THOUGHT_HEAD_RE.exec(trimmed);
+  if (!m) return null;
+  const duration = m[1] ? m[1].replace(/\s+/g, ' ').trim() : '';
+  let body = (m[2] || '').trim();
+  if (body.startsWith('(') && body.endsWith(')') && body.length > 2) {
+    body = body.slice(1, -1).trim();
+  }
+  return { duration, body };
+}
 
 function classifyPrismToolTone(cleanText, ansiStyles, toolCall) {
   const firstTone = Array.isArray(ansiStyles)
@@ -3561,6 +3638,13 @@ function resolvePrismEffectiveRoles(visible) {
       roles[i] = 'status_footer';
       continue;
     }
+    if (
+      (r === 'thought' || r === 'prose' || r === 'log_entry') &&
+      isExplicitAgentToolLine(trimmed, r)
+    ) {
+      roles[i] = 'tool_call';
+      continue;
+    }
     if (r === 'prose' && TP_INLINE_DIVIDER_RE.test(trimmed)) {
       roles[i] = 'inline_divider';
       continue;
@@ -3571,6 +3655,10 @@ function resolvePrismEffectiveRoles(visible) {
     }
     if (r === 'prose' && TP_STEP_HEADER_RE.test(trimmed)) {
       roles[i] = 'step_header';
+      continue;
+    }
+    if ((r === 'prose' || r === 'log_entry') && TP_LIVE_SPINNER_RE.test(trimmed) && !TP_STEP_HEADER_RE.test(trimmed)) {
+      roles[i] = 'live_status';
       continue;
     }
     if (
@@ -3625,7 +3713,84 @@ function resolvePrismEffectiveRoles(visible) {
   return roles;
 }
 
-function renderPrismToolRowHtml(block) {
+function classifyPrismWorkBucket(cleanText, ansiStyles, toolCall) {
+  if (TP_LIVE_VERB_RE.test(cleanText)) return 'live';
+  if (toolCall && typeof toolCall.kind === 'string') {
+    if (toolCall.kind === 'run') return 'run';
+    if (toolCall.kind === 'edit') return 'edit';
+    if (toolCall.kind === 'read' || toolCall.kind === 'search') return 'read';
+  }
+  if (/^(?:Failed|Error|Deleted|Removed)\b/i.test(cleanText)) return 'err';
+  if (/^(?:Ran|Running|Executed|Command|Shell|Bash|Tested)\b/i.test(cleanText)) return 'run';
+  if (/^(?:Edited|Editing|Wrote|Writing|Created|Updated|Patched|Added|Saved)\b/i.test(cleanText)) return 'edit';
+  if (/^(?:Explored|Read|Reading|Searched|Searching|Listed|Viewed|Viewing|Inspected|Checked|Grep|Glob|Find|Found)\b/i.test(cleanText)) {
+    return 'read';
+  }
+  const tone = classifyPrismToolTone(cleanText, ansiStyles, toolCall);
+  if (tone === 'warn') return 'run';
+  if (tone === 'good') return 'edit';
+  if (tone === 'err') return 'err';
+  return 'read';
+}
+
+function extractPrismArtifactHints(payload, bucket, out, seen) {
+  if (!payload || out.length >= 2) return;
+  const text = payload.trim();
+  if (!text) return;
+
+  // Split multi-item payloads joined by middot or comma (e.g. `prism-calm-mocks.html, styles.css` or `node --check public/app.js · npm test ×2`)
+  const parts = text.split(/\s*[·,]\s*/).filter(Boolean);
+  for (const part of parts) {
+    if (out.length >= 2) break;
+    const cleaned = part
+      .replace(/\s*[×x]\d+\s*$/i, '')
+      .replace(/^["'`(]+|["'`)]+$/g, '')
+      .trim();
+    if (!cleaned) continue;
+
+    // File path or filename with known extension
+    const fileMatch = /([A-Za-z0-9._-]+\.(?:[cm]?[jt]sx?|json|ya?ml|toml|md|mdx|txt|css|scss|html?|svg|py|rb|rs|go|swift|sh|sql|wasm|onnx))\b/i.exec(
+      cleaned,
+    );
+    if (fileMatch) {
+      const name = fileMatch[1];
+      const key = name.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(name);
+      }
+      continue;
+    }
+
+    // Concise command token for `run` actions (e.g. `npm test`, `git status`, `ego-browser`, `grep`)
+    if (bucket === 'run' || bucket === 'live') {
+      const cmdPart = cleaned.split(/\s*[|;&]\s*/)[0].trim();
+      const tokens = cmdPart.split(/\s+/).filter(Boolean);
+      if (tokens.length > 0) {
+        let bin = tokens[0].replace(/^.*\//, '');
+        if (/^[A-Za-z0-9._-]+$/.test(bin)) {
+          let label = bin;
+          if (
+            tokens.length > 1 &&
+            /^(?:npm|pnpm|yarn|bun|git|cargo|go|node|npx|python3?|pytest|swift|xcodebuild|make|docker|kubectl)$/i.test(bin) &&
+            /^[A-Za-z0-9._:-]+$/.test(tokens[1]) &&
+            !tokens[1].startsWith('-')
+          ) {
+            label = `${bin} ${tokens[1]}`;
+          }
+          if (label.length > 22) label = `${label.slice(0, 21)}…`;
+          const key = label.toLowerCase();
+          if (!seen.has(key)) {
+            seen.add(key);
+            out.push(label);
+          }
+        }
+      }
+    }
+  }
+}
+
+function renderPrismToolRowHtml(block, surfaceKey) {
   const rawText = typeof block.text === 'string' ? block.text : '';
   const trimmed = rawText.trim();
   if (block.toolCall?.kind === 'summary' || TP_COLLAPSED_ACTIONS_RE.test(trimmed)) {
@@ -3633,36 +3798,39 @@ function renderPrismToolRowHtml(block) {
   }
   const leadMatch = TP_TOOL_LEAD_BULLET_RE.exec(rawText);
   const shift = leadMatch ? Array.from(leadMatch[0]).length : 0;
-  const totalLen = Array.from(rawText).length;
-  const cleanText = leadMatch ? rawText.slice(leadMatch[0].length) : rawText;
-  const shiftedSpans = shift > 0 ? slicePrismRuns(block.spans, shift, totalLen) : block.spans;
-  const shiftedAnsi = shift > 0 ? slicePrismRuns(block.ansiStyles, shift, totalLen) : block.ansiStyles;
+  let cleanText = leadMatch ? rawText.slice(leadMatch[0].length) : rawText;
+  cleanText = cleanText.replace(TP_CTRL_HINT_RE, '').trimEnd();
+  const cleanTotal = Array.from(cleanText).length;
+  const shiftedSpans = shift > 0 ? slicePrismRuns(block.spans, shift, shift + cleanTotal) : slicePrismRuns(block.spans, 0, cleanTotal);
+  const shiftedAnsi = shift > 0 ? slicePrismRuns(block.ansiStyles, shift, shift + cleanTotal) : slicePrismRuns(block.ansiStyles, 0, cleanTotal);
 
-  const tone = classifyPrismToolTone(cleanText, block.ansiStyles, block.toolCall);
-  const dotCls =
-    tone === 'warn'
-      ? 'tp-inline-dot-warn'
-      : tone === 'good'
-        ? 'tp-inline-dot-good'
-        : tone === 'err'
-          ? 'tp-inline-dot-err'
-          : 'tp-inline-dot-accent';
+  const bucket = classifyPrismWorkBucket(cleanText, block.ansiStyles, block.toolCall);
+  const dotCls = `is-${bucket}`;
 
-  // Highlight leading verb phrase (e.g. "Explored 1 file", "Ran 2 commands", "Edited 2 files")
-  let contentHtml = '';
+  let verbHtml = '';
+  let cmdHtml = '';
   const vm = TP_TOOL_VERB_RE.exec(cleanText);
   if (vm) {
     const verb = vm[1];
     const verbLen = Array.from(verb).length;
-    const restText = cleanText.slice(verb.length);
-    const cleanTotal = Array.from(cleanText).length;
-    const restSpans = slicePrismRuns(shiftedSpans, verbLen, cleanTotal);
-    const restAnsi = slicePrismRuns(shiftedAnsi, verbLen, cleanTotal);
-    contentHtml =
-      `<span class="tp-tool-verb is-${tone}">${escapeHtml(verb)}</span>` +
-      renderPrismSpansHtml(restText, restSpans, restAnsi);
+    let restText = cleanText.slice(verb.length);
+    const leadingSpace = /^\s+/.exec(restText);
+    const spaceLen = leadingSpace ? Array.from(leadingSpace[0]).length : 0;
+    restText = restText.slice(leadingSpace ? leadingSpace[0].length : 0);
+    let restStart = verbLen + spaceLen;
+    let restEnd = cleanTotal;
+    // Strip outer wrapping parens on single command payloads e.g. `Ran (ego-browser ...)`
+    if (restText.startsWith('(') && restText.endsWith(')') && restText.length > 2) {
+      restText = restText.slice(1, -1);
+      restStart += 1;
+      restEnd -= 1;
+    }
+    const restSpans = slicePrismRuns(shiftedSpans, restStart, restEnd);
+    const restAnsi = slicePrismRuns(shiftedAnsi, restStart, restEnd);
+    verbHtml = `<span class="tp-tool-verb">${escapeHtml(verb)}</span>`;
+    cmdHtml = `<span class="tp-tool-cmd">${renderPrismSpansHtml(restText, restSpans, restAnsi)}</span>`;
   } else {
-    contentHtml = renderPrismSpansHtml(cleanText, shiftedSpans, shiftedAnsi);
+    cmdHtml = `<span class="tp-tool-cmd">${renderPrismSpansHtml(cleanText, shiftedSpans, shiftedAnsi)}</span>`;
   }
 
   const metaBits = [];
@@ -3678,7 +3846,142 @@ function renderPrismToolRowHtml(block) {
   }
   const metaHtml = metaBits.length > 0 ? `<span class="tp-tool-meta">${metaBits.join(' · ')}</span>` : '';
 
-  return `<div class="tp-tool-row"><span class="tp-inline-dot ${dotCls}" aria-hidden="true"></span><div class="tp-tool-line">${contentHtml}${metaHtml}</div></div>`;
+  const expandKey = `${surfaceKey || ''}|${cleanText.slice(0, 72)}`;
+  const expandedCls = prismToolExpandState.has(expandKey) ? ' is-expanded' : '';
+
+  return (
+    `<div class="tp-tool-row${expandedCls}" data-tool-key="${escapeHtml(expandKey)}">` +
+    `<span class="tp-sdot ${dotCls}" aria-hidden="true"></span>` +
+    `${verbHtml}${cmdHtml}${metaHtml}` +
+    `</div>`
+  );
+}
+
+function summarizePrismWorkTools(toolBlocks, extraSummaries, liveInfo) {
+  const counts = { read: 0, edit: 0, run: 0, err: 0, other: 0 };
+  let liveLabel = liveInfo ? (liveInfo.elapsed ? `running ${liveInfo.elapsed}` : liveInfo.body || 'running') : '';
+  const artifacts = [];
+  const seenArtifacts = new Set();
+
+  for (const block of toolBlocks) {
+    const rawText = typeof block?.text === 'string' ? block.text : '';
+    const trimmed = rawText.trim();
+    if (!trimmed || block?.toolCall?.kind === 'summary' || TP_COLLAPSED_ACTIONS_RE.test(trimmed)) {
+      continue;
+    }
+    const leadMatch = TP_TOOL_LEAD_BULLET_RE.exec(rawText);
+    const cleanText = (leadMatch ? rawText.slice(leadMatch[0].length) : rawText)
+      .replace(TP_CTRL_HINT_RE, '')
+      .trim();
+    const bucket = classifyPrismWorkBucket(cleanText, block?.ansiStyles, block?.toolCall);
+    const vm = TP_TOOL_VERB_RE.exec(cleanText);
+    let count = 1;
+    let payload = cleanText;
+    if (vm) {
+      const numMatch = /\b(\d+)\b/.exec(vm[1]);
+      if (numMatch) {
+        const parsed = Number.parseInt(numMatch[1], 10);
+        if (Number.isFinite(parsed) && parsed > 0) count = parsed;
+      }
+      let rest = cleanText.slice(vm[1].length).trim();
+      if (rest.startsWith('(') && rest.endsWith(')') && rest.length > 2) {
+        rest = rest.slice(1, -1).trim();
+      }
+      payload = rest;
+    }
+
+    if (bucket === 'live') {
+      if (!liveLabel) {
+        liveLabel = (vm ? vm[1].trim() : 'running').toLowerCase();
+      }
+    } else if (bucket === 'read' || bucket === 'edit' || bucket === 'run' || bucket === 'err') {
+      counts[bucket] += count;
+    } else {
+      counts.other += count;
+    }
+
+    extractPrismArtifactHints(payload, bucket, artifacts, seenArtifacts);
+  }
+
+  let unparsedMore = 0;
+  for (const rawSummary of extraSummaries) {
+    const text = String(rawSummary || '');
+    let matchedBreakdown = false;
+    const paren = /\(([^)]+)\)/.exec(text);
+    if (paren) {
+      const inner = paren[1];
+      const readM = /(\d+)\s+(?:reads?|explored|files?|search(?:es)?|lookups?)\b/i.exec(inner);
+      const editM = /(\d+)\s+(?:edits?|writes?|updates?|patches?)\b/i.exec(inner);
+      const runM = /(\d+)\s+(?:commands?|cmds?|runs?|tests?|execs?)\b/i.exec(inner);
+      const errM = /(\d+)\s+(?:errors?|failures?|failed)\b/i.exec(inner);
+      if (readM) {
+        counts.read += Number.parseInt(readM[1], 10) || 0;
+        matchedBreakdown = true;
+      }
+      if (editM) {
+        counts.edit += Number.parseInt(editM[1], 10) || 0;
+        matchedBreakdown = true;
+      }
+      if (runM) {
+        counts.run += Number.parseInt(runM[1], 10) || 0;
+        matchedBreakdown = true;
+      }
+      if (errM) {
+        counts.err += Number.parseInt(errM[1], 10) || 0;
+        matchedBreakdown = true;
+      }
+    }
+    if (!matchedBreakdown) {
+      const moreM = /(\d+)\s+more\b/i.exec(text);
+      if (moreM) unparsedMore += Number.parseInt(moreM[1], 10) || 0;
+    }
+  }
+
+  const items = [];
+  if (liveLabel) {
+    items.push(
+      `<span class="tp-work-item is-live-label"><span class="tp-sdot is-live" aria-hidden="true"></span>${escapeHtml(liveLabel)}</span>`,
+    );
+  }
+  if (counts.read > 0) {
+    items.push(
+      `<span class="tp-work-item"><span class="tp-sdot is-read" aria-hidden="true"></span>${counts.read} read</span>`,
+    );
+  }
+  if (counts.edit > 0) {
+    items.push(
+      `<span class="tp-work-item"><span class="tp-sdot is-edit" aria-hidden="true"></span>${counts.edit} edit</span>`,
+    );
+  }
+  if (counts.run > 0) {
+    items.push(
+      `<span class="tp-work-item"><span class="tp-sdot is-run" aria-hidden="true"></span>${counts.run} run</span>`,
+    );
+  }
+  if (counts.err > 0) {
+    items.push(
+      `<span class="tp-work-item"><span class="tp-sdot is-err" aria-hidden="true"></span>${counts.err} err</span>`,
+    );
+  }
+  if (counts.other > 0) {
+    items.push(
+      `<span class="tp-work-item"><span class="tp-sdot is-read" aria-hidden="true"></span>${counts.other} action${counts.other === 1 ? '' : 's'}</span>`,
+    );
+  }
+  if (unparsedMore > 0) {
+    items.push(`<span class="tp-work-more">+${unparsedMore} more</span>`);
+  }
+
+  const dotsHtml = `<span class="tp-work-dots">${items.join('')}</span>`;
+  const artifactHtml =
+    artifacts.length > 0
+      ? `<span class="tp-work-artifacts"> · ${escapeHtml(artifacts.join(', '))}</span>`
+      : '';
+
+  return {
+    html: `${dotsHtml}${artifactHtml}`,
+    isLive: Boolean(liveLabel),
+  };
 }
 
 function slicePrismRuns(runs, start, end) {
@@ -3777,7 +4080,11 @@ function renderPrismSpansHtml(text, spans, ansiStyles) {
         }
         break;
       case 'path':
-        html += `<code class="tp-span tp-span-path${extra}">${esc}</code>`;
+        if (isLikelyFilePathSpan(seg)) {
+          html += renderSplitPathHtml(seg, extra);
+        } else {
+          html += extra ? `<span class="${ansiCls.join(' ')}">${esc}</span>` : esc;
+        }
         break;
       case 'id':
         html += `<code class="tp-span tp-span-id${extra}">${esc}</code>`;
@@ -3857,30 +4164,6 @@ function renderPrismProseHtml(text, spans, ansiStyles, options = {}) {
         if (ne > ns) nextAnsi.push({ start: ns, end: ne, bold: true });
       }
       return renderPrismSpansHtml(cleanCps.join(''), remap(baseSpans), nextAnsi);
-    }
-  }
-
-  // 2. Auto-bold concise numbered/bullet list-item lead-ins (e.g. `Root Directory: ...`, `Title — body`)
-  if (!hasBoldAlready) {
-    if (options.isListBody) {
-      const lm = TP_PROSE_BODY_LEAD_RE.exec(raw);
-      if (lm && !/^https?:\/\//i.test(lm[1].trim())) {
-        const tLen = Array.from(lm[1]).length;
-        if (tLen >= 2) {
-          const augAnsi = [...baseAnsi, { start: 0, end: tLen, bold: true }];
-          return renderPrismSpansHtml(raw, baseSpans, augAnsi);
-        }
-      }
-    } else {
-      const lm = TP_PROSE_LIST_LEAD_RE.exec(raw);
-      if (lm && !/^https?:\/\//i.test(lm[2].trim())) {
-        const pLen = Array.from(lm[1]).length;
-        const tLen = Array.from(lm[2]).length;
-        if (tLen >= 2) {
-          const augAnsi = [...baseAnsi, { start: pLen, end: pLen + tLen, bold: true }];
-          return renderPrismSpansHtml(raw, baseSpans, augAnsi);
-        }
-      }
     }
   }
 
@@ -4075,6 +4358,17 @@ function renderPrismBlocks(blocks, stats, surfaceKey) {
 
   const effectiveRoles = resolvePrismEffectiveRoles(visible);
   const indentLevels = computePrismIndentLevels(visible, effectiveRoles);
+  let lastUserTurnIdx = -1;
+  for (let i = visible.length - 1; i >= 0; i--) {
+    const r = effectiveRoles[i];
+    if (r === 'user_turn' || r === 'prompt') {
+      const stripped = (visible[i]?.text || '').replace(/^\s*[❯›>$]\s*/, '').trim();
+      if (stripped.length > 0) {
+        lastUserTurnIdx = i;
+        break;
+      }
+    }
+  }
   const frag = document.createDocumentFragment();
   let checklistTreeOffset = 0;
   for (let i = 0; i < visible.length; i++) {
@@ -4082,6 +4376,7 @@ function renderPrismBlocks(blocks, stats, surfaceKey) {
     const role = effectiveRoles[i] || 'prose';
     const text = typeof b.text === 'string' ? b.text : '';
     const detailKey = getPrismBlockDetailKey(surfaceKey, b, i);
+    const isPriorTurn = lastUserTurnIdx > 0 && i < lastUserTurnIdx;
     if (role !== 'checklist_item') {
       checklistTreeOffset = 0;
     }
@@ -4095,17 +4390,17 @@ function renderPrismBlocks(blocks, stats, surfaceKey) {
       const shiftedSpans = shift > 0 ? slicePrismRuns(b.spans, shift, totalLen) : b.spans;
       const shiftedAnsi = shift > 0 ? slicePrismRuns(b.ansiStyles, shift, totalLen) : b.ansiStyles;
       const isEmptyPrompt = cleaned.trim().length === 0;
-      const prevRole = i > 0 ? effectiveRoles[i - 1] : null;
-      if (i > 0 && !isEmptyPrompt && prevRole !== 'user_turn' && prevRole !== 'prompt') {
-        const sep = document.createElement('div');
-        sep.className = 'tp-turn-divider';
-        sep.setAttribute('aria-hidden', 'true');
-        frag.appendChild(sep);
-      }
       const el = document.createElement('div');
-      el.className = isEmptyPrompt ? 'tp-block tp-prompt tp-prompt-empty' : 'tp-block tp-prompt';
-      const bodyHtml = isEmptyPrompt ? '' : renderPrismSpansHtml(cleaned, shiftedSpans, shiftedAnsi);
-      el.innerHTML = `<span class="tp-prompt-caret" aria-hidden="true">${escapeHtml(caret)}</span><span class="tp-prompt-body">${bodyHtml}</span>`;
+      if (isEmptyPrompt) {
+        el.className = 'tp-block tp-prompt tp-prompt-empty';
+        el.innerHTML = `<span class="tp-prompt-caret" aria-hidden="true">${escapeHtml(caret)}</span>`;
+      } else {
+        el.className = isPriorTurn ? 'tp-block tp-prompt is-prior-turn' : 'tp-block tp-prompt';
+        const bodyHtml = renderPrismSpansHtml(cleaned, shiftedSpans, shiftedAnsi);
+        const tsHtml = b.timestamp ? `<span class="tp-prompt-ts">${escapeHtml(b.timestamp)}</span>` : '';
+        el.innerHTML =
+          `<div class="tp-prompt-line"><span class="tp-prompt-caret" aria-hidden="true">${escapeHtml(caret)}</span><span class="tp-prompt-body">${bodyHtml}</span>${tsHtml}</div>`;
+      }
       frag.appendChild(el);
       continue;
     }
@@ -4188,68 +4483,50 @@ function renderPrismBlocks(blocks, stats, surfaceKey) {
       continue;
     }
 
-    if (role === 'thought_inline') {
-      const el = document.createElement('div');
-      el.className = 'tp-block tp-thought-inline';
-      const headMatch = /^([○●▸▾]\s*Thought for\s+\S+)(.*)$/i.exec(text.trim());
-      if (headMatch) {
-        el.innerHTML = `<span class="tp-thought-inline-head">${escapeHtml(headMatch[1])}</span><span class="tp-thought-inline-rest">${escapeHtml(headMatch[2])}</span>`;
-      } else {
-        el.innerHTML = renderPrismSpansHtml(text, b.spans, b.ansiStyles);
+    if (role === 'live_status') {
+      const lm = TP_LIVE_SPINNER_RE.exec(text.trim());
+      let body = lm ? lm[1].trim() : text.trim();
+      let elapsed = '';
+      const tm = /\s+(\d+(?:\.\d+)?[hms](?:\s*\d+s)?)$/.exec(body);
+      if (tm) {
+        elapsed = tm[1];
+        body = body.slice(0, tm.index).trim();
       }
+      const el = document.createElement('div');
+      el.className = 'tp-block tp-live-band';
+      el.innerHTML =
+        `<div class="tp-live-left"><span class="tp-inline-dot tp-inline-dot-live" aria-hidden="true"></span><span class="tp-live-text">${escapeHtml(body)}</span></div>` +
+        (elapsed ? `<span class="tp-live-time">${escapeHtml(elapsed)}</span>` : '');
       frag.appendChild(el);
       continue;
     }
 
-    if (role === 'thought') {
-      const lines = text.split('\n');
-      const firstLine = (lines[0] || 'Reasoning').trim();
-      const hasExplicitThoughtPrefix = /^[○●▸▾]?\s*Thought\b/i.test(firstLine);
-      const cleanedFirst = firstLine.replace(/^[○●▸▾]\s*/, '');
-      // Single-line collapsed thought summary (e.g. "○ Thought for 1m 19s (...)") -> flat quiet line, no empty disclosure box
-      if (lines.length === 1 && hasExplicitThoughtPrefix) {
-        const el = document.createElement('div');
-        el.className = 'tp-block tp-thought-inline';
-        const hm = /^(Thought for\s+\S+)(.*)$/i.exec(cleanedFirst);
-        if (hm) {
-          el.innerHTML = `<span class="tp-thought-inline-head">○ ${escapeHtml(hm[1])}</span><span class="tp-thought-inline-rest">${escapeHtml(hm[2])}</span>`;
-        } else {
-          el.innerHTML = renderPrismSpansHtml(text, b.spans, b.ansiStyles);
-        }
-        frag.appendChild(el);
-        continue;
+    if (role === 'thought_inline' || role === 'thought' || role === 'tool_call') {
+      // W1 · Single Tinted Sheet: unify a thought + its contiguous tool calls (+ collapsed rollups + trailing live status) into ONE cohesive block
+      let thoughtBlock = null;
+      let j = i;
+      if (role === 'thought_inline' || role === 'thought') {
+        thoughtBlock = b;
+        j = i + 1;
       }
-      const details = document.createElement('details');
-      details.className = 'tp-block tp-thought';
-      const saved = prismDetailsState.get(detailKey);
-      details.open = saved !== undefined ? saved : !b.collapse;
-      details.addEventListener('toggle', () => {
-        prismDetailsState.set(detailKey, details.open);
-      });
-      const preview = cleanedFirst.length > 84 ? `${cleanedFirst.slice(0, 84)}…` : cleanedFirst;
-      const summary = document.createElement('summary');
-      const hm = /^(Thought for\s+\S+)(.*)$/i.exec(preview);
-      summary.innerHTML = hm
-        ? `<span class="tp-chevron" aria-hidden="true">▸</span><span class="tp-summary-preview"><span class="tp-thought-inline-head">${escapeHtml(hm[1])}</span>${escapeHtml(hm[2])}</span>`
-        : `<span class="tp-chevron" aria-hidden="true">▸</span><span class="tp-thought-inline-head">Thought</span><span class="tp-summary-preview">${escapeHtml(preview)}</span>`;
-      const body = document.createElement('div');
-      body.className = 'tp-thought-body';
-      body.innerHTML = renderPrismSpansHtml(text, b.spans, b.ansiStyles);
-      details.append(summary, body);
-      frag.appendChild(details);
-      continue;
-    }
 
-    if (role === 'tool_call') {
-      // Group consecutive tool calls (and interspersed `... N more actions ...` summaries) into one tight container
-      const groupRows = [renderPrismToolRowHtml(b)];
-      let j = i + 1;
+      const groupBlocks = [];
+      const extraSummaries = [];
+      const groupRows = [];
+      let liveInfo = null;
+
       while (j < visible.length) {
         const nextBlock = visible[j];
         const nextRole = effectiveRoles[j] || 'prose';
         const nextText = typeof nextBlock?.text === 'string' ? nextBlock.text.trim() : '';
         if (nextRole === 'tool_call') {
-          groupRows.push(renderPrismToolRowHtml(nextBlock));
+          if (nextBlock?.toolCall?.kind === 'summary' || TP_COLLAPSED_ACTIONS_RE.test(nextText)) {
+            extraSummaries.push(nextText);
+            groupRows.push(`<div class="tp-tool-summary-row">${escapeHtml(nextText)}</div>`);
+          } else {
+            groupBlocks.push(nextBlock);
+            groupRows.push(renderPrismToolRowHtml(nextBlock, surfaceKey));
+          }
           j++;
           continue;
         }
@@ -4257,16 +4534,124 @@ function renderPrismBlocks(blocks, stats, surfaceKey) {
           (nextRole === 'prose' || nextRole === 'log_entry') &&
           TP_COLLAPSED_ACTIONS_RE.test(nextText)
         ) {
+          extraSummaries.push(nextText);
           groupRows.push(`<div class="tp-tool-summary-row">${escapeHtml(nextText)}</div>`);
+          j++;
+          continue;
+        }
+        if (nextRole === 'live_status' && (thoughtBlock || groupBlocks.length > 0)) {
+          const lm = TP_LIVE_SPINNER_RE.exec(nextText);
+          let bodyTxt = lm ? lm[1].trim() : nextText;
+          let elapsed = '';
+          const tm = /\s+(\d+(?:\.\d+)?[hms](?:\s*\d+s)?)$/.exec(bodyTxt);
+          if (tm) {
+            elapsed = tm[1];
+            bodyTxt = bodyTxt.slice(0, tm.index).trim();
+          }
+          liveInfo = { body: bodyTxt, elapsed };
+          groupRows.push(
+            `<div class="tp-tool-row">` +
+              `<span class="tp-sdot is-live" aria-hidden="true"></span>` +
+              `<span class="tp-tool-verb">running</span>` +
+              `<span class="tp-tool-cmd">${escapeHtml(bodyTxt)}${elapsed ? ` (${escapeHtml(elapsed)})` : ''}</span>` +
+              `</div>`,
+          );
           j++;
           continue;
         }
         break;
       }
-      const groupEl = document.createElement('div');
-      groupEl.className = 'tp-block tp-tool-group';
-      groupEl.innerHTML = groupRows.join('');
-      frag.appendChild(groupEl);
+
+      let thoughtTime = '';
+      let thoughtLead = '';
+      let thoughtExtraHtml = '';
+      if (thoughtBlock) {
+        const tText = typeof thoughtBlock.text === 'string' ? thoughtBlock.text : '';
+        const tLines = tText.split('\n').filter((ln, idx, arr) => idx < arr.length - 1 || ln.trim().length > 0);
+        const firstLine = (tLines[0] || '').trim();
+        const parsed = parsePrismThoughtParts(firstLine);
+        if (parsed && (parsed.duration || parsed.body)) {
+          thoughtTime = parsed.duration || 'Thought';
+          thoughtLead = parsed.body || '';
+        } else {
+          thoughtTime = 'Thought';
+          thoughtLead = firstLine.replace(/^[○●▸▾]\s*/, '');
+        }
+        if (tLines.length > 1) {
+          const firstLineLen = Array.from(tLines[0] || '').length;
+          const restText = tLines.slice(1).join('\n').trimStart();
+          if (restText) {
+            const offset = firstLineLen + 1;
+            const totalLen = Array.from(tText).length;
+            const restSpans = slicePrismRuns(thoughtBlock.spans, offset, totalLen);
+            const restAnsi = slicePrismRuns(thoughtBlock.ansiStyles, offset, totalLen);
+            thoughtExtraHtml = `<div class="tp-work-thought-full">${renderPrismSpansHtml(restText, restSpans, restAnsi)}</div>`;
+          }
+        }
+      }
+
+      const hasTools = groupBlocks.length > 0 || extraSummaries.length > 0 || Boolean(liveInfo);
+      const toolSummary = hasTools ? summarizePrismWorkTools(groupBlocks, extraSummaries, liveInfo) : null;
+      const isLiveBlock = Boolean(toolSummary?.isLive);
+      const canExpand = hasTools || Boolean(thoughtExtraHtml) || thoughtLead.length > 110;
+
+      const dotThoughtCls = isLiveBlock ? 'is-live' : 'is-thought';
+      const thoughtHtml = thoughtBlock
+        ? `<div class="tp-work-thought">` +
+          `<span class="tp-sdot ${dotThoughtCls}" aria-hidden="true"></span>` +
+          `<span class="tp-work-time">${escapeHtml(thoughtTime)}</span>` +
+          (thoughtLead ? `<span class="tp-work-text">${escapeHtml(thoughtLead)}</span>` : '') +
+          `</div>`
+        : '';
+
+      if (!canExpand) {
+        const el = document.createElement('div');
+        el.className = isPriorTurn
+          ? 'tp-block tp-work-block is-static is-prior-turn'
+          : 'tp-block tp-work-block is-static';
+        el.innerHTML = thoughtHtml;
+        frag.appendChild(el);
+        i = j - 1;
+        continue;
+      }
+
+      const work = document.createElement('details');
+      work.className = isPriorTurn ? 'tp-block tp-work-block is-prior-turn' : 'tp-block tp-work-block';
+      const workKey = `${surfaceKey || ''}|work|${i}|${(b.text || '').slice(0, 48)}`;
+      const savedOpen = prismDetailsState.get(workKey);
+      work.open = savedOpen !== undefined ? savedOpen : false;
+      work.addEventListener('toggle', () => {
+        prismDetailsState.set(workKey, work.open);
+      });
+
+      const summary = document.createElement('summary');
+      summary.className = 'tp-work-summary';
+      if (hasTools) {
+        summary.innerHTML =
+          thoughtHtml +
+          `<div class="tp-work-meta${thoughtBlock ? '' : ' is-solo'}">` +
+          `<span class="tp-work-counts">${toolSummary.html}</span>` +
+          `<span class="tp-chevron" aria-hidden="true">▸</span>` +
+          `</div>`;
+      } else {
+        summary.innerHTML =
+          `<div class="tp-work-thought-row">` +
+          thoughtHtml +
+          `<span class="tp-chevron" aria-hidden="true">▸</span>` +
+          `</div>`;
+      }
+
+      const body = document.createElement('div');
+      body.className = 'tp-work-body';
+      body.innerHTML = thoughtExtraHtml + groupRows.join('');
+      if (body.innerHTML) {
+        work.append(summary, body);
+      } else {
+        // Long single-line thought: expanding unclamps `.tp-work-thought` without an empty body separator
+        work.classList.add('is-clamp-only');
+        work.append(summary);
+      }
+      frag.appendChild(work);
       i = j - 1;
       continue;
     }
@@ -4461,7 +4846,11 @@ function renderPrismBlocks(blocks, stats, surfaceKey) {
       ]
         .filter(Boolean)
         .join(' ');
-      p.className = b.isDim ? 'tp-block tp-prose tp-prose-list-item tp-is-dim' : 'tp-block tp-prose tp-prose-list-item';
+      const listClasses = ['tp-block', 'tp-prose', 'tp-prose-list-item'];
+      if (b.isDim) listClasses.push('tp-is-dim');
+      if (isNum) listClasses.push('is-ordered');
+      if (indentLevel > 0) listClasses.push('is-nested');
+      p.className = listClasses.join(' ');
       if (indentLevel > 0) {
         p.style.setProperty('--tp-indent-level', String(indentLevel));
       }
@@ -4470,16 +4859,24 @@ function renderPrismBlocks(blocks, stats, surfaceKey) {
         `<span class="${markerCls}" aria-hidden="true">${escapeHtml(marker)}</span>` +
         `<div class="tp-list-body">${renderPrismProseHtml(bodyText, bodySpans, bodyAnsi, { isListBody: true })}</div>`;
     } else {
-      const isHeading = isPrismSectionHeading(visible, i, false);
-      p.className = isHeading ? 'tp-block tp-prose tp-prose-heading' : 'tp-block tp-prose';
+      const isTip = TP_TIP_LINE_RE.test(text.trim());
+      const isHeading = !isTip && isPrismSectionHeading(visible, i, false);
+      p.className = isTip
+        ? 'tp-block tp-prose tp-tip'
+        : isHeading
+          ? 'tp-block tp-prose tp-prose-heading'
+          : 'tp-block tp-prose';
       if (b.isDim && !isHeading) {
         p.classList.add('tp-is-dim');
       }
-      if (indentLevel > 0 && !isHeading) {
+      if (indentLevel > 0 && !isHeading && !isTip) {
         p.style.setProperty('--tp-indent-level', String(indentLevel));
         p.classList.add('tp-prose-indented');
       }
       p.innerHTML = `${metaHtml}${renderPrismProseHtml(text, b.spans, b.ansiStyles)}`;
+    }
+    if (isPriorTurn) {
+      p.classList.add('is-prior-turn');
     }
     frag.appendChild(p);
   }
@@ -7245,6 +7642,22 @@ window.addEventListener('pageshow', (e) => {
     connectStream({ reason: 'pageshow restore' });
   }
 });
+
+if (els.prismOutput) {
+  els.prismOutput.addEventListener('click', (e) => {
+    if (e.target.closest('a')) return;
+    const sel = window.getSelection();
+    if (sel && sel.toString().trim().length > 0) return;
+    const row = e.target.closest('.tp-tool-row[data-tool-key]');
+    if (!row) return;
+    const key = row.getAttribute('data-tool-key');
+    const expanded = row.classList.toggle('is-expanded');
+    if (key) {
+      if (expanded) prismToolExpandState.add(key);
+      else prismToolExpandState.delete(key);
+    }
+  });
+}
 
 if (els.deckVersion) {
   els.deckVersion.addEventListener('click', () => {

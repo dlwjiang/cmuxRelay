@@ -20,6 +20,8 @@ struct BridgeStatus {
     let configFile: String
     let logFile: String
     let bridgeToken: String
+    let bridgeVersion: String?
+    let repoVersion: String?
 }
 
 struct PairResponse: Decodable {
@@ -49,10 +51,12 @@ private struct HealthApiResponse: Decodable {
         let errorCode: String?
         let hint: String?
         let error: String?
+        let bridgeVersion: String?
     }
     struct InnerCaffeinate: Decodable {
         let active: Bool?
     }
+    let bridgeVersion: String?
     let authenticated: Bool?
     let authCode: String?
     let health: InnerHealth?
@@ -123,16 +127,18 @@ private final class LockedPipeBuffer {
 }
 
 final class ShellRunner {
+    let repoPath: String
     let scriptPath: String
 
     init() {
-        if let repoPath = Bundle.main.object(forInfoDictionaryKey: "CmuxRepoPath") as? String,
-           !repoPath.isEmpty {
-            self.scriptPath = (repoPath as NSString).appendingPathComponent("scripts/cmux-remote.sh")
+        if let configuredRepoPath = Bundle.main.object(forInfoDictionaryKey: "CmuxRepoPath") as? String,
+           !configuredRepoPath.isEmpty {
+            self.repoPath = configuredRepoPath
         } else {
             let exeDir = (CommandLine.arguments[0] as NSString).deletingLastPathComponent
-            self.scriptPath = ((exeDir as NSString).appendingPathComponent("../../../scripts/cmux-remote.sh") as NSString).standardizingPath
+            self.repoPath = ((exeDir as NSString).appendingPathComponent("../../..") as NSString).standardizingPath
         }
+        self.scriptPath = (self.repoPath as NSString).appendingPathComponent("scripts/cmux-remote.sh")
     }
 
     func runProcessSync(
@@ -318,6 +324,20 @@ final class NativeStatusProbe {
         return isBridgeProcess(pid: pid) ? Int(pid) : nil
     }
 
+    private func readRepoVersion() -> String? {
+        let versionPath = (runner.repoPath as NSString).appendingPathComponent("src/version.ts")
+        guard let content = try? String(contentsOfFile: versionPath, encoding: .utf8) else {
+            return nil
+        }
+        guard let regex = try? NSRegularExpression(pattern: #"BRIDGE_VERSION\s*=\s*['"]([^'"]+)['"]"#),
+              let match = regex.firstMatch(in: content, range: NSRange(content.startIndex..., in: content)),
+              let range = Range(match.range(at: 1), in: content) else {
+            return nil
+        }
+        let version = String(content[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return version.isEmpty ? nil : version
+    }
+
     private func findTailscaleBinaryOnQueue() -> String? {
         if tailscaleBinChecked {
             return cachedTailscaleBin
@@ -407,6 +427,7 @@ final class NativeStatusProbe {
             } else if http.statusCode == 403 {
                 lock.lock()
                 parsed = HealthApiResponse(
+                    bridgeVersion: nil,
                     authenticated: false,
                     authCode: "forbidden_user",
                     health: nil,
@@ -432,18 +453,21 @@ final class NativeStatusProbe {
             let running = pid != nil
             let autostart = FileManager.default.fileExists(atPath: self.plistPath)
             let ts = self.probeTailscaleIfNeeded(userspaceMode: cfg.userspaceMode, force: forceTailscale)
+            let repoVersion = self.readRepoVersion()
 
             var cmuxReachable = false
             var cmuxErrorCode = ""
             var cmuxHint = ""
             var authCode = ""
             var caffeinateActive = false
+            var bridgeVersion: String? = nil
             if running, let health = self.fetchHealthSync(port: cfg.port, token: cfg.bridgeToken) {
                 cmuxReachable = health.health?.cmuxReachable ?? false
                 cmuxErrorCode = health.health?.errorCode ?? ""
                 cmuxHint = health.health?.hint ?? health.health?.error ?? ""
                 authCode = health.authCode ?? ""
                 caffeinateActive = health.caffeinate?.active ?? false
+                bridgeVersion = health.bridgeVersion ?? health.health?.bridgeVersion
             }
 
             let status = BridgeStatus(
@@ -462,7 +486,9 @@ final class NativeStatusProbe {
                 caffeinateActive: caffeinateActive,
                 configFile: self.configFile,
                 logFile: self.logFile,
-                bridgeToken: cfg.bridgeToken
+                bridgeToken: cfg.bridgeToken,
+                bridgeVersion: bridgeVersion,
+                repoVersion: repoVersion
             )
             DispatchQueue.main.async {
                 completion(status)
@@ -872,6 +898,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             color = .tertiaryLabelColor
         }
 
+        if let st = status, st.running {
+            if let ver = st.bridgeVersion, !ver.isEmpty {
+                button.toolTip = "Relay \(ver): Running"
+            } else {
+                button.toolTip = "Relay: Running"
+            }
+        } else {
+            button.toolTip = "Relay: Stopped"
+        }
+
         if nextState == lastBarIconState {
             return
         }
@@ -879,7 +915,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         button.image = makeStatusDotImage(color: color)
         button.imagePosition = .imageLeading
         button.title = " Relay"
-        button.toolTip = status?.running == true ? "Relay: Running" : "Relay: Stopped"
     }
 
     private func refreshStatus(forceTailscale: Bool, completion: (() -> Void)?) {
@@ -941,6 +976,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         headerItem.isEnabled = false
         menu.addItem(headerItem)
 
+        if let st = status {
+            let versionText: String?
+            if st.running {
+                if let active = st.bridgeVersion, !active.isEmpty {
+                    if let disk = st.repoVersion, !disk.isEmpty, disk != active {
+                        versionText = "Active: \(active) (\(disk) on disk)"
+                    } else {
+                        versionText = "Active: \(active)"
+                    }
+                } else if let disk = st.repoVersion, !disk.isEmpty {
+                    versionText = "Active: unknown (\(disk) on disk)"
+                } else {
+                    versionText = nil
+                }
+            } else if let disk = st.repoVersion, !disk.isEmpty {
+                versionText = "Version: \(disk) (stopped)"
+            } else {
+                versionText = nil
+            }
+
+            if let versionText {
+                let versionItem = NSMenuItem(title: versionText, action: nil, keyEquivalent: "")
+                versionItem.isEnabled = false
+                menu.addItem(versionItem)
+            }
+        }
+
         if let url = status?.tailscaleUrl, status?.running == true {
             let urlItem = NSMenuItem(title: url, action: #selector(copyUrl), keyEquivalent: "")
             urlItem.target = self
@@ -951,6 +1013,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // Primary Start / Stop Action
         if status?.running == true {
+            let restartTitle: String
+            if let active = status?.bridgeVersion, !active.isEmpty,
+               let disk = status?.repoVersion, !disk.isEmpty, disk != active {
+                restartTitle = "Restart Relay (→ \(disk))"
+            } else {
+                restartTitle = "Restart Relay"
+            }
+            let restartItem = NSMenuItem(title: restartTitle, action: #selector(handleRestart), keyEquivalent: "")
+            restartItem.target = self
+            restartItem.isEnabled = !busy
+            menu.addItem(restartItem)
+
             let stopItem = NSMenuItem(title: "Stop Relay", action: #selector(handleStop), keyEquivalent: "")
             stopItem.target = self
             stopItem.isEnabled = !busy
@@ -1104,6 +1178,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func handleStart() {
         startBridge(showQRAfter: false)
+    }
+
+    @objc private func handleRestart() {
+        busy = true
+        updateBarIcon()
+        runner.run(["restart"]) { [weak self] code, out, err in
+            guard let self else { return }
+            self.busy = false
+            self.refreshStatus(forceTailscale: true) {
+                if code != 0 {
+                    self.showAlert(title: "Could not restart Relay", message: (err + "\n" + out).trimmingCharacters(in: .whitespacesAndNewlines))
+                }
+            }
+        }
     }
 
     @objc private func handleStop() {

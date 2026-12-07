@@ -20,7 +20,12 @@ import {
   parseCookies,
   safeTokenEquals,
 } from './auth.ts';
-import { classifySurfaceRole, detectTerminalActivity, hashActivityTail } from './activity.ts';
+import {
+  classifySurfaceRole,
+  detectAgentScreen,
+  detectTerminalActivity,
+  hashActivityTail,
+} from './activity.ts';
 import { extractAgentBrief } from './brief.ts';
 import { CaffeinateController } from './caffeinate.ts';
 import { computeStateRevision, normalizeAgentState } from './cmux.ts';
@@ -592,6 +597,7 @@ export function createBridgeServer(
       lastTailHash: string;
       lastChangedAt: number;
       detected: AgentActivityState;
+      isAgentScreen: boolean;
       probedAt: number;
     }
   >();
@@ -709,19 +715,25 @@ export function createBridgeServer(
     const tailHash = hashActivityTail(text);
     const prev = surfaceActivityMap.get(surfaceRef);
     const prevDetected = prev?.detected;
+    const prevIsAgent = prev?.isAgentScreen;
     let lastChangedAt = prev?.lastChangedAt ?? 0;
     if (prev && prev.lastTailHash !== tailHash) {
       lastChangedAt = now;
     }
     const recentlyChanged = lastChangedAt > 0 && now - lastChangedAt <= surfaceRecentChangeMs;
     const detected = detectTerminalActivity(text, { recentlyChanged });
+    const isAgentScreen = detectAgentScreen(text);
     surfaceActivityMap.set(surfaceRef, {
       lastTailHash: tailHash,
       lastChangedAt,
       detected,
+      isAgentScreen,
       probedAt: now,
     });
-    return prevDetected !== undefined && prevDetected !== detected;
+    const activityChanged = prevDetected !== undefined && prevDetected !== detected;
+    const roleChanged =
+      prevIsAgent !== undefined ? prevIsAgent !== isAgentScreen : isAgentScreen;
+    return activityChanged || roleChanged;
   }
 
   function applyActivityAndFinalize(
@@ -741,11 +753,11 @@ export function createBridgeServer(
 
       for (const surf of ws.surfaces) {
         liveRefs.add(surf.ref);
-        if (!surf.role) {
-          surf.role = classifySurfaceRole(surf, ws.sidebar);
-        }
-        const sidebarAgent = ws.sidebar?.agents?.find((a) => a.surfaceRef === surf.ref);
         const probed = surfaceActivityMap.get(surf.ref);
+        surf.role = classifySurfaceRole(surf, ws.sidebar, {
+          isAgentScreen: probed?.isAgentScreen,
+        });
+        const sidebarAgent = ws.sidebar?.agents?.find((a) => a.surfaceRef === surf.ref);
         let activity: AgentActivityState = 'idle';
 
         if (
@@ -1106,22 +1118,34 @@ export function createBridgeServer(
         now < interactiveSelectYieldUntil ||
         (!opts.force && hasActivelyStreamingWatcher));
 
+    let siblingDiscoveryProbes = 0;
     for (const ws of rawSnap.workspaces) {
+      const wsViewed = isWorkspaceActivelyViewed(ws.ref);
       for (const surf of ws.surfaces) {
-        const role = classifySurfaceRole(surf, ws.sidebar);
+        const cached = surfaceActivityMap.get(surf.ref);
+        const role = classifySurfaceRole(surf, ws.sidebar, {
+          isAgentScreen: cached?.isAgentScreen,
+        });
         surf.role = role;
+        const isTerminal = surf.type === 'terminal' || surf.type === 'agent-session';
+        const needsOneTimeSiblingProbe =
+          wsViewed &&
+          role === 'shell' &&
+          surf.type === 'terminal' &&
+          !cached &&
+          siblingDiscoveryProbes < 4;
         if (
           !probesPaused &&
           rawSnap.health.cmuxReachable &&
-          role === 'agent' &&
-          (surf.type === 'terminal' || surf.type === 'agent-session')
+          isTerminal &&
+          (role === 'agent' || needsOneTimeSiblingProbe)
         ) {
           // Active SSE screen watchers already feed recordSurfaceSample() directly
           if (!opts.awaitProbes && watchedSurfaces.has(surf.ref)) continue;
           const backoffUntil = probeFailureBackoffUntil.get(surf.ref) ?? 0;
           if (now < backoffUntil) continue;
-          const cached = surfaceActivityMap.get(surf.ref);
           if (opts.force || !cached || now - cached.probedAt >= SURFACE_PROBE_TTL_MS) {
+            if (needsOneTimeSiblingProbe) siblingDiscoveryProbes++;
             candidates.push({ workspaceRef: ws.ref, surfaceRef: surf.ref });
           }
         }

@@ -1,0 +1,1616 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>TermPrism — Unified Work Block Compression Mocks</title>
+    <style>
+      :root {
+        --mono: 'SF Mono', ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace;
+        --sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif;
+        --term-size: 11.5px;
+        --term-lh: 1.45;
+        --canvas: #e5eaf1;
+        --ink: #0f172a;
+        --ink-body: #1e293b;
+        --ink-soft: #475569;
+        --ink-muted: #64748b;
+        --ink-faint: #94a3b8;
+        --bullet-green: #15803d;
+        --tok-purple: #7e22ce;
+        --tok-purple-bg: rgba(126, 34, 206, 0.07);
+        --path-file-bg: #eef2f6;
+        --path-file-ink: #0f172a;
+        --path-dir: #94a3b8;
+        --dot-thought: #2563eb;
+        --dot-read: #2563eb;
+        --dot-edit: #16a34a;
+        --dot-run: #d97706;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        padding: 22px 20px 72px;
+        background: var(--canvas);
+        color: var(--ink);
+        font-family: var(--sans);
+        -webkit-font-smoothing: antialiased;
+      }
+
+      body.dark-page {
+        --canvas: #070b13;
+        --ink: #f1f5f9;
+        --ink-body: #e2e8f0;
+        --ink-soft: #94a3b8;
+        --ink-muted: #94a3b8;
+        --ink-faint: #64748b;
+        --bullet-green: #6ee09e;
+        --tok-purple: #c49ef8;
+        --tok-purple-bg: rgba(196, 158, 248, 0.12);
+        --path-file-bg: rgba(148, 163, 184, 0.16);
+        --path-file-ink: #f8fafc;
+        --path-dir: #64748b;
+        --dot-thought: #60a5fa;
+        --dot-read: #60a5fa;
+        --dot-edit: #4ade80;
+        --dot-run: #fbbf24;
+      }
+
+      .page-head {
+        max-width: 1700px;
+        margin: 0 auto 18px;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: flex-end;
+        justify-content: space-between;
+        gap: 14px;
+      }
+
+      .page-head h1 {
+        margin: 0 0 4px;
+        font-size: 18px;
+        font-weight: 500;
+        letter-spacing: -0.01em;
+      }
+
+      .page-head p {
+        margin: 0;
+        font-size: 13px;
+        color: var(--ink-soft);
+        max-width: 820px;
+        line-height: 1.45;
+      }
+
+      .controls {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .seg {
+        display: inline-flex;
+        background: rgba(15, 23, 42, 0.08);
+        padding: 3px;
+        border-radius: 10px;
+        gap: 2px;
+      }
+
+      body.dark-page .seg {
+        background: rgba(255, 255, 255, 0.08);
+      }
+
+      .seg button,
+      .pill-btn {
+        border: 0;
+        background: transparent;
+        color: var(--ink-soft);
+        font-family: var(--sans);
+        font-size: 12px;
+        padding: 6px 11px;
+        border-radius: 7px;
+        cursor: pointer;
+      }
+
+      .seg button.active {
+        background: #ffffff;
+        color: #0f172a;
+        box-shadow: 0 1px 2px rgba(15, 23, 42, 0.1);
+      }
+
+      body.dark-page .seg button.active {
+        background: #1e293b;
+        color: #f8fafc;
+      }
+
+      .pill-btn {
+        background: rgba(255, 255, 255, 0.72);
+        border: 1px solid rgba(15, 23, 42, 0.1);
+        color: var(--ink);
+      }
+
+      body.dark-page .pill-btn {
+        background: rgba(255, 255, 255, 0.07);
+        border-color: rgba(255, 255, 255, 0.12);
+        color: #f1f5f9;
+      }
+
+      .grid {
+        max-width: 1700px;
+        margin: 0 auto;
+        display: grid;
+        grid-template-columns: repeat(3, minmax(360px, 390px));
+        justify-content: center;
+        gap: 24px 20px;
+        align-items: start;
+      }
+
+      @media (max-width: 1220px) {
+        .grid {
+          grid-template-columns: repeat(2, minmax(350px, 390px));
+        }
+      }
+
+      @media (max-width: 780px) {
+        .grid {
+          grid-template-columns: minmax(320px, 390px);
+        }
+      }
+
+      .column {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .col-meta {
+        padding: 0 4px;
+      }
+
+      .col-title {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 13px;
+        font-weight: 500;
+        color: var(--ink);
+      }
+
+      .col-tag {
+        font-family: var(--mono);
+        font-size: 10px;
+        color: var(--ink-muted);
+        background: rgba(255, 255, 255, 0.85);
+        border: 1px solid rgba(15, 23, 42, 0.09);
+        border-radius: 999px;
+        padding: 2px 7px;
+        white-space: nowrap;
+      }
+
+      body.dark-page .col-tag {
+        background: rgba(255, 255, 255, 0.06);
+        border-color: rgba(255, 255, 255, 0.1);
+      }
+
+      .col-desc {
+        margin: 3px 0 0;
+        font-size: 11.5px;
+        color: var(--ink-muted);
+        line-height: 1.4;
+      }
+
+      /* Phone shell */
+      .phone {
+        width: 390px;
+        max-width: 100%;
+        background: #ffffff;
+        border-radius: 28px;
+        border: 1px solid rgba(15, 23, 42, 0.14);
+        box-shadow: 0 12px 32px rgba(15, 23, 42, 0.1);
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+      }
+
+      body.dark-page .phone {
+        background: #0c121e;
+        border-color: rgba(255, 255, 255, 0.1);
+        box-shadow: 0 16px 36px rgba(0, 0, 0, 0.45);
+      }
+
+      .phone-top {
+        background: #f8fafc;
+        border-bottom: 1px solid #e2e8f0;
+        padding: 9px 14px 8px;
+      }
+
+      body.dark-page .phone-top {
+        background: #0a0f1a;
+        border-bottom-color: rgba(255, 255, 255, 0.08);
+      }
+
+      .phone-nav {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 11.5px;
+        color: #2563eb;
+        margin-bottom: 6px;
+      }
+
+      .phone-ws {
+        text-align: center;
+        color: var(--ink);
+        font-size: 12.5px;
+      }
+
+      .phone-toolbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        font-size: 11px;
+        color: var(--ink-soft);
+      }
+
+      .key-row {
+        display: flex;
+        gap: 4px;
+      }
+
+      .kbtn {
+        background: #ffffff;
+        border: 1px solid #dbe2ec;
+        border-radius: 6px;
+        padding: 2px 7px;
+        font-size: 10.5px;
+        color: #334155;
+      }
+
+      body.dark-page .kbtn {
+        background: #131c2e;
+        border-color: rgba(255, 255, 255, 0.1);
+        color: #cbd5e1;
+      }
+
+      .kbtn.c {
+        color: #b91c1c;
+        background: #fef2f2;
+        border-color: #fecaca;
+      }
+
+      body.dark-page .kbtn.c {
+        color: #fca5a5;
+        background: rgba(185, 28, 28, 0.18);
+        border-color: rgba(248, 113, 113, 0.25);
+      }
+
+      .mode-pill {
+        display: inline-flex;
+        border: 1px solid #dbe2ec;
+        background: #edf2f7;
+        border-radius: 999px;
+        padding: 2px;
+        font-size: 10.5px;
+      }
+
+      body.dark-page .mode-pill {
+        background: #111927;
+        border-color: rgba(255, 255, 255, 0.1);
+      }
+
+      .mode-pill span {
+        padding: 1px 8px;
+        border-radius: 999px;
+      }
+
+      .mode-pill .on {
+        background: #ffffff;
+        color: #1d4ed8;
+      }
+
+      body.dark-page .mode-pill .on {
+        background: #1d2a44;
+        color: #93c5fd;
+      }
+
+      /* Viewport: exact terminal font parity */
+      .viewport {
+        font-family: var(--mono);
+        font-size: var(--term-size);
+        font-weight: 400;
+        font-style: normal;
+        line-height: var(--term-lh);
+        letter-spacing: 0;
+        font-variant-ligatures: none;
+        font-kerning: none;
+        background: #ffffff;
+        color: #0f172a;
+        display: flex;
+        flex-direction: column;
+      }
+
+      body.dark-page .viewport {
+        background: #0c121e;
+        color: #e2e8f0;
+      }
+
+      .viewport summary {
+        list-style: none;
+        cursor: pointer;
+        user-select: none;
+      }
+
+      .viewport summary::-webkit-details-marker {
+        display: none;
+      }
+
+      /* Shared H3 pieces user loves (kept identical across all 6 mocks) */
+      .prior-turn {
+        padding: 7px 12px 9px;
+        background: #f8fafc;
+        color: #94a3b8;
+      }
+
+      body.dark-page .prior-turn {
+        background: #080c15;
+        color: #64748b;
+      }
+
+      .user-bar {
+        display: flex;
+        align-items: flex-start;
+        gap: 7px;
+        padding: 8px 12px;
+        background: #090d16;
+        color: #f8fafc;
+        border-top: 1px solid #020617;
+        border-bottom: 1px solid #1e293b;
+      }
+
+      body.dark-page .user-bar {
+        background: #f1f5f9;
+        color: #020617;
+        border-top: 1px solid #ffffff;
+        border-bottom: 1px solid #cbd5e1;
+      }
+
+      .user-bar .caret {
+        color: #60a5fa;
+        flex: none;
+      }
+
+      body.dark-page .user-bar .caret {
+        color: #1d4ed8;
+      }
+
+      .prose {
+        padding: 10px 12px 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        color: #0f172a;
+      }
+
+      body.dark-page .prose {
+        color: #e2e8f0;
+      }
+
+      .prose-compact {
+        padding: 8px 12px;
+        color: #0f172a;
+      }
+
+      body.dark-page .prose-compact {
+        color: #e2e8f0;
+      }
+
+      .sec-head {
+        margin-top: 2px;
+        padding-top: 8px;
+        border-top: 1px solid rgba(15, 23, 42, 0.09);
+        color: #0f172a;
+      }
+
+      body.dark-page .sec-head {
+        border-top-color: rgba(255, 255, 255, 0.1);
+        color: #f8fafc;
+      }
+
+      .b-list {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+      }
+
+      .b-item {
+        display: grid;
+        grid-template-columns: 12px minmax(0, 1fr);
+        align-items: start;
+      }
+
+      .b-item.sub {
+        padding-left: 14px;
+      }
+
+      .b-dot {
+        color: var(--bullet-green);
+      }
+
+      .tok {
+        color: var(--tok-purple);
+        background: var(--tok-purple-bg);
+        border-radius: 3px;
+        padding: 0 3px;
+      }
+
+      .p-dir {
+        color: var(--path-dir);
+      }
+
+      .p-file {
+        color: var(--path-file-ink);
+        background: var(--path-file-bg);
+        border-radius: 3px;
+        padding: 0 3px;
+      }
+
+      .phone-bottom {
+        border-top: 1px solid #e2e8f0;
+        background: #f8fafc;
+        padding: 8px 12px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-family: var(--mono);
+        font-size: 11px;
+        color: #94a3b8;
+      }
+
+      body.dark-page .phone-bottom {
+        border-top-color: rgba(255, 255, 255, 0.08);
+        background: #0a0f1a;
+      }
+
+      .live-pulse {
+        display: inline-block;
+        width: 5px;
+        height: 5px;
+        border-radius: 50%;
+        background: var(--dot-run);
+        vertical-align: 1px;
+        margin-right: 4px;
+        animation: pulse 1.3s ease-in-out infinite;
+      }
+
+      /* Compact semantic color dots */
+      .sdot {
+        display: inline-block;
+        width: 5px;
+        height: 5px;
+        border-radius: 50%;
+        vertical-align: 1px;
+        margin-right: 3px;
+        flex: none;
+      }
+
+      .sdot.read {
+        background: var(--dot-read);
+      }
+
+      .sdot.edit {
+        background: var(--dot-edit);
+      }
+
+      .sdot.run {
+        background: var(--dot-run);
+      }
+
+      .sdot.thought {
+        width: 6px;
+        height: 6px;
+        background: transparent;
+        border: 1.25px solid var(--dot-thought);
+        vertical-align: 0.5px;
+        margin-right: 4px;
+      }
+
+      .act-group {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        flex-wrap: nowrap;
+      }
+
+      .act-item {
+        display: inline-flex;
+        align-items: center;
+        white-space: nowrap;
+      }
+
+      .act-item .sdot {
+        vertical-align: 0;
+        margin-right: 3px;
+      }
+
+      /* On dark-docked W6 strip in light mode, brighten dots for dark surface contrast */
+      body:not(.dark-page) .w6-dock {
+        --dot-thought: #60a5fa;
+        --dot-read: #60a5fa;
+        --dot-edit: #4ade80;
+        --dot-run: #fbbf24;
+      }
+
+      body.dark-page .w6-dock {
+        --dot-thought: #2563eb;
+        --dot-read: #2563eb;
+        --dot-edit: #16a34a;
+        --dot-run: #d97706;
+      }
+
+      body[data-dot-density='words'] .lbl-tight,
+      body[data-dot-density='words'] .lbl-num {
+        display: none;
+      }
+
+      body[data-dot-density='tight'] .lbl-word,
+      body[data-dot-density='tight'] .lbl-num {
+        display: none;
+      }
+
+      body[data-dot-density='nums'] .lbl-word,
+      body[data-dot-density='nums'] .lbl-tight {
+        display: none;
+      }
+
+      @keyframes pulse {
+        0%,
+        100% {
+          opacity: 1;
+        }
+        50% {
+          opacity: 0.35;
+        }
+      }
+
+      .clamp-2 {
+        display: -webkit-box;
+        -webkit-box-orient: vertical;
+        -webkit-line-clamp: 2;
+        overflow: hidden;
+      }
+
+      .clamp-1 {
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      /* Shared expanded trace list styling inside unified work blocks */
+      .trace-expanded {
+        margin-top: 7px;
+        padding-top: 7px;
+        border-top: 1px solid rgba(15, 23, 42, 0.08);
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
+      body.dark-page .trace-expanded {
+        border-top-color: rgba(255, 255, 255, 0.09);
+      }
+
+      .trace-row {
+        display: grid;
+        grid-template-columns: 64px minmax(0, 1fr);
+        gap: 6px;
+        align-items: baseline;
+      }
+
+      .trace-verb {
+        color: #64748b;
+        display: inline-flex;
+        align-items: center;
+        white-space: nowrap;
+      }
+
+      body.dark-page .trace-verb {
+        color: #94a3b8;
+      }
+
+      .trace-arg {
+        color: #334155;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      body.dark-page .trace-arg {
+        color: #cbd5e1;
+      }
+
+      .trace-more {
+        color: #64748b;
+        padding-left: 70px;
+      }
+
+      .chev {
+        color: #64748b;
+        flex: none;
+        transition: transform 0.15s ease;
+        display: inline-block;
+      }
+
+      details[open] .chev {
+        transform: rotate(90deg);
+      }
+
+      /* ============================================================
+         CURRENT v39 (Reference for comparison)
+         ============================================================ */
+      .ref-thought {
+        padding: 7px 12px;
+        background: #eef4ff;
+        border-bottom: 1px solid #cbdcf8;
+        color: #0f172a;
+      }
+
+      .ref-pill {
+        display: inline-block;
+        padding: 0 6px;
+        margin-right: 6px;
+        border-radius: 3px;
+        background: #1e3a8a;
+        color: #eff6ff;
+        line-height: 1.3;
+      }
+
+      .ref-drawer {
+        padding: 6px 12px;
+        background: #dde4ee;
+        border-bottom: 1px solid #bfcad8;
+        color: #475569;
+      }
+
+      /* ============================================================
+         W1 · Single Tinted Sheet (One Surface, Monochrome Ink)
+         ============================================================ */
+      .w1-block {
+        background: #f2f4f7;
+        border-bottom: 1px solid #dde2ea;
+        padding: 8px 12px;
+        color: #1e293b;
+      }
+
+      body.dark-page .w1-block {
+        background: #111826;
+        border-bottom-color: rgba(255, 255, 255, 0.09);
+        color: #cbd5e1;
+      }
+
+      .w1-thought {
+        color: #1e293b;
+      }
+
+      body.dark-page .w1-thought {
+        color: #dbe3ef;
+      }
+
+      .w1-time {
+        color: #64748b;
+        margin-right: 6px;
+      }
+
+      .w1-meta {
+        margin-top: 5px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        color: #64748b;
+      }
+
+      .w1-counts {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .w1-counts .hi {
+        color: #334155;
+      }
+
+      body.dark-page .w1-counts .hi {
+        color: #cbd5e1;
+      }
+
+      /* ============================================================
+         W2 · Telemetry-First Receipt (Header Bar + Thought Below)
+         ============================================================ */
+      .w2-block {
+        background: #eff2f6;
+        border-bottom: 1px solid #dce2eb;
+        padding: 7px 12px 8px;
+      }
+
+      body.dark-page .w2-block {
+        background: #101725;
+        border-bottom-color: rgba(255, 255, 255, 0.09);
+      }
+
+      .w2-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        color: #475569;
+      }
+
+      body.dark-page .w2-head {
+        color: #94a3b8;
+      }
+
+      .w2-stats {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .w2-stats .dur {
+        color: #0f172a;
+      }
+
+      body.dark-page .w2-stats .dur {
+        color: #f1f5f9;
+      }
+
+      .w2-thought {
+        margin-top: 4px;
+        color: #475569;
+      }
+
+      body.dark-page .w2-thought {
+        color: #94a3b8;
+      }
+
+      .w2-files {
+        margin-top: 4px;
+        color: #64748b;
+      }
+
+      /* ============================================================
+         W3 · Inset Quiet Well (Discrete Block on White Canvas)
+         ============================================================ */
+      .w3-wrap {
+        padding: 8px 12px 2px;
+      }
+
+      .w3-block {
+        background: #f5f7fa;
+        border: 1px solid #e2e7ef;
+        border-radius: 8px;
+        padding: 7px 10px;
+      }
+
+      body.dark-page .w3-block {
+        background: #111826;
+        border-color: rgba(255, 255, 255, 0.1);
+      }
+
+      .w3-top {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .w3-thought {
+        color: #1e293b;
+        min-width: 0;
+        flex: 1;
+      }
+
+      body.dark-page .w3-thought {
+        color: #dce3ef;
+      }
+
+      .w3-time {
+        color: #64748b;
+        flex: none;
+      }
+
+      .w3-foot {
+        margin-top: 6px;
+        padding-top: 5px;
+        border-top: 1px solid rgba(15, 23, 42, 0.07);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        color: #64748b;
+      }
+
+      body.dark-page .w3-foot {
+        border-top-color: rgba(255, 255, 255, 0.07);
+      }
+
+      /* ============================================================
+         W4 · Terminal-Glyph Tree (Pure Mono, Whisper Wash)
+         ============================================================ */
+      .w4-block {
+        background: #f7f8fa;
+        border-bottom: 1px solid #eaeef4;
+        padding: 7px 12px;
+      }
+
+      body.dark-page .w4-block {
+        background: #0f1623;
+        border-bottom-color: rgba(255, 255, 255, 0.07);
+      }
+
+      .w4-line {
+        display: grid;
+        grid-template-columns: 14px minmax(0, 1fr) auto;
+        gap: 4px;
+        align-items: start;
+      }
+
+      .w4-glyph {
+        color: #94a3b8;
+      }
+
+      .w4-thought {
+        color: #334155;
+      }
+
+      body.dark-page .w4-thought {
+        color: #cbd5e1;
+      }
+
+      .w4-sub {
+        margin-top: 3px;
+        color: #64748b;
+      }
+
+      .w4-expand-hint {
+        color: #94a3b8;
+      }
+
+      /* ============================================================
+         W5 · Aligned Mono Spec Grid (2-Col Key / Value Ledger)
+         ============================================================ */
+      .w5-block {
+        background: #f3f5f8;
+        border-bottom: 1px solid #dfe4ec;
+        padding: 7px 12px;
+      }
+
+      body.dark-page .w5-block {
+        background: #101725;
+        border-bottom-color: rgba(255, 255, 255, 0.09);
+      }
+
+      .w5-grid {
+        display: grid;
+        grid-template-columns: 60px minmax(0, 1fr);
+        row-gap: 4px;
+        column-gap: 8px;
+        align-items: start;
+      }
+
+      .w5-k {
+        color: #94a3b8;
+      }
+
+      .w5-v {
+        color: #1e293b;
+        min-width: 0;
+      }
+
+      body.dark-page .w5-v {
+        color: #dbe3ef;
+      }
+
+      .w5-v-muted {
+        color: #475569;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        min-width: 0;
+      }
+
+      body.dark-page .w5-v-muted {
+        color: #94a3b8;
+      }
+
+      /* ============================================================
+         W6 · Dark-Docked Work Slab (Prompt + Work Fused on 1 Plane)
+         ============================================================ */
+      .w6-turn-header {
+        background: #090d16;
+        border-top: 1px solid #020617;
+        border-bottom: 1px solid #1e293b;
+        color: #f8fafc;
+      }
+
+      body.dark-page .w6-turn-header {
+        background: #f1f5f9;
+        border-top: 1px solid #ffffff;
+        border-bottom: 1px solid #cbd5e1;
+        color: #020617;
+      }
+
+      .w6-prompt {
+        display: flex;
+        align-items: flex-start;
+        gap: 7px;
+        padding: 8px 12px 7px;
+      }
+
+      .w6-prompt .caret {
+        color: #60a5fa;
+      }
+
+      body.dark-page .w6-prompt .caret {
+        color: #1d4ed8;
+      }
+
+      .w6-dock {
+        background: #111827;
+        border-top: 1px solid rgba(255, 255, 255, 0.08);
+        padding: 6px 12px 7px;
+        color: #94a3b8;
+      }
+
+      body.dark-page .w6-dock {
+        background: #e2e8f0;
+        border-top-color: rgba(15, 23, 42, 0.1);
+        color: #475569;
+      }
+
+      .w6-dock-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .w6-dock-stat {
+        color: #cbd5e1;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      body.dark-page .w6-dock-stat {
+        color: #1e293b;
+      }
+
+      .w6-dock-thought {
+        margin-top: 3px;
+        color: #94a3b8;
+      }
+
+      body.dark-page .w6-dock-thought {
+        color: #475569;
+      }
+
+      .w6-dock .trace-expanded {
+        border-top-color: rgba(255, 255, 255, 0.1);
+      }
+
+      .w6-dock .trace-verb {
+        color: #64748b;
+      }
+
+      .w6-dock .trace-arg {
+        color: #cbd5e1;
+      }
+
+      body.dark-page .w6-dock .trace-expanded {
+        border-top-color: rgba(15, 23, 42, 0.12);
+      }
+
+      body.dark-page .w6-dock .trace-arg {
+        color: #1e293b;
+      }
+
+      .w6-mid-block {
+        background: #f3f5f8;
+        border-top: 1px solid #e2e8f0;
+        border-bottom: 1px solid #e2e8f0;
+        padding: 6px 12px;
+        color: #475569;
+      }
+
+      body.dark-page .w6-mid-block {
+        background: #111826;
+        border-color: rgba(255, 255, 255, 0.08);
+        color: #94a3b8;
+      }
+
+      /* Scenario visibility */
+      [data-scenario] {
+        display: none;
+      }
+
+      body[data-active-scenario='single'] [data-scenario='single'] {
+        display: flex;
+        flex-direction: column;
+      }
+
+      body[data-active-scenario='multi'] [data-scenario='multi'] {
+        display: flex;
+        flex-direction: column;
+      }
+    </style>
+  </head>
+  <body data-active-scenario="single" data-dot-density="words">
+    <header class="page-head">
+      <div>
+        <h1>TermPrism — Unified Work Block + Compact Color Dots</h1>
+        <p>
+          Same 6 single-block layouts, now with <strong>compact semantic color dots</strong> back
+          (<span class="sdot thought"></span>thought · <span class="sdot read"></span>read ·
+          <span class="sdot edit"></span>edit · <span class="sdot run"></span>run) inside one
+          cohesive surface — zero multi-band borders or oversized pills. Switch dot compactness in
+          the toolbar and tap any block to expand.
+        </p>
+      </div>
+      <div class="controls">
+        <div class="seg" role="tablist" aria-label="Scenario">
+          <button class="active" data-set-scenario="single">Your Screenshot Turn</button>
+          <button data-set-scenario="multi">Multi-Step + Live</button>
+        </div>
+        <div class="seg" role="tablist" aria-label="Dot density">
+          <button class="active" data-set-density="words">●16 read</button>
+          <button data-set-density="tight">●16r ●2e</button>
+          <button data-set-density="nums">●16 ●2</button>
+        </div>
+        <div class="seg" role="tablist" aria-label="Theme">
+          <button class="active" data-set-theme="light">Light</button>
+          <button data-set-theme="dark">Dark</button>
+        </div>
+        <button class="pill-btn" id="toggleAllBtn">Expand all blocks</button>
+      </div>
+    </header>
+
+    <main class="grid" id="grid"></main>
+
+    <script>
+      const PROSE_SINGLE = `
+        <div class="prose">
+          <div>Implemented H3 · Max Signal Contrast and exact Classic ↔ Prism font parity, and bumped Relay to v39.</div>
+          <div class="sec-head">What changed</div>
+          <div class="b-list">
+            <div class="b-item">
+              <span class="b-dot">•</span>
+              <div>H3 · Max Signal Contrast (<span class="p-dir">public/</span><span class="p-file">styles.css</span>):</div>
+            </div>
+            <div class="b-item sub">
+              <span class="b-dot">•</span>
+              <div>User prompt bar: full-bleed jet-black anchor (#090d16, crisp light ink, blue caret) in light mode and inverted light anchor (#f1f5f9) in dark mode.</div>
+            </div>
+            <div class="b-item sub">
+              <span class="b-dot">•</span>
+              <div>Exact Classic ↔ Prism font parity: both share <span class="tok">--mono</span>, <span class="tok">--term-font-size</span>, weight 400, and <span class="tok">line-height: 1.45</span>.</div>
+            </div>
+            <div class="b-item">
+              <span class="b-dot">•</span>
+              <div>Version bumped to v39 for clean PWA/service-worker cache busting:</div>
+            </div>
+            <div class="b-item sub">
+              <span class="b-dot">•</span>
+              <div><span class="p-dir">src/</span><span class="p-file">version.ts</span> · <span class="p-dir">public/</span><span class="p-file">index.html</span></div>
+            </div>
+          </div>
+        </div>
+      `;
+
+      function dotCounts(items) {
+        return `<span class="act-group">${items
+          .map(({ kind, n, word, tight }) => {
+            const dot =
+              kind === 'live'
+                ? '<span class="live-pulse" style="margin-right:3px;vertical-align:0"></span>'
+                : `<span class="sdot ${kind}"></span>`;
+            if (kind === 'live') {
+              return `<span class="act-item">${dot}${word}</span>`;
+            }
+            return `<span class="act-item">${dot}<span class="lbl-word">${n} ${word}</span><span class="lbl-tight">${n}${tight}</span><span class="lbl-num">${n}</span></span>`;
+          })
+          .join('')}</span>`;
+      }
+
+      const DOTS_SINGLE = dotCounts([
+        { kind: 'read', n: 16, word: 'read', tight: 'r' },
+        { kind: 'edit', n: 2, word: 'edit', tight: 'e' },
+        { kind: 'run', n: 13, word: 'run', tight: 'x' },
+      ]);
+
+      const DOTS_M1 = dotCounts([
+        { kind: 'read', n: 1, word: 'read', tight: 'r' },
+        { kind: 'run', n: 4, word: 'run', tight: 'x' },
+      ]);
+
+      const DOTS_M2 = dotCounts([
+        { kind: 'live', word: 'running 4s' },
+        { kind: 'run', n: 3, word: 'run', tight: 'x' },
+      ]);
+
+      const EXPANDED_SINGLE = `
+        <div class="trace-expanded">
+          <div class="trace-row"><span class="trace-verb"><span class="sdot read"></span>explored</span><span class="trace-arg">prism-calm-mocks.html, styles.css</span></div>
+          <div class="trace-row"><span class="trace-verb"><span class="sdot run"></span>ran</span><span class="trace-arg">/usr/bin/grep -n "term-font-size|renderPrism" public/app.js</span></div>
+          <div class="trace-more">… 25 more (<span class="sdot read"></span>14 · <span class="sdot edit"></span>2 · <span class="sdot run"></span>9)</div>
+          <div class="trace-row"><span class="trace-verb"><span class="sdot run"></span>ran ×3</span><span class="trace-arg">node --check public/app.js · npm test ×2</span></div>
+        </div>
+      `;
+
+      const EXPANDED_M1 = `
+        <div class="trace-expanded">
+          <div class="trace-row"><span class="trace-verb"><span class="sdot read"></span>explored</span><span class="trace-arg">output.txt</span></div>
+          <div class="trace-row"><span class="trace-verb"><span class="sdot run"></span>ran ×4</span><span class="trace-arg">ego-browser nodejs -e … · magick /Users/davidj… ×2</span></div>
+        </div>
+      `;
+
+      const EXPANDED_M2 = `
+        <div class="trace-expanded">
+          <div class="trace-row"><span class="trace-verb"><span class="sdot run"></span>ran ×3</span><span class="trace-arg">ego-browser nodejs -e 'const task = await taskSpace(4)…'</span></div>
+          <div class="trace-row"><span class="trace-verb"><span class="live-pulse" style="margin-right:3px;vertical-align:0"></span>running</span><span class="trace-arg">await page.click('Save Draft') (4s)</span></div>
+        </div>
+      `;
+
+      const PRIOR_TURN = `
+        <div class="prior-turn">
+          <div><span class="p-dir">./scripts/</span><span class="p-file">build-macos-app.sh</span> <span class="tok">--install-applications</span></div>
+          <div style="margin-top:4px">Then quit and reopen Relay.app from the menu bar to pick up the new binary.</div>
+        </div>
+      `;
+
+      const USER_BAR_SINGLE = `
+        <div class="user-bar">
+          <span class="caret">&gt;</span>
+          <div>no continue forwards, lets' do h3 max signal contrast, and also have terminal and prism fonts be exaclty the same size and style, *exactly*</div>
+        </div>
+      `;
+
+      const USER_BAR_MULTI = `
+        <div class="user-bar">
+          <span class="caret">&gt;</span>
+          <div>hmm nothing was uploaded and i don't see the verification ca try again</div>
+        </div>
+      `;
+
+      const THOUGHT_TEXT =
+        'Target elements (`fallbackBtn`, `retryBtn`) and specified line numbers fall entirely outside the code…';
+
+      const M1_THOUGHT =
+        'Identified the active dialog submission target for the 4:3 web cover. Proceeding to execute confirmation…';
+
+      const M2_THOUGHT =
+        'Categorization points to "Other House Models" under the household group for bathroom accessories…';
+
+      const MODELS = [
+        {
+          id: 'W1',
+          name: 'W1 · Single Tinted Sheet',
+          tag: '1 band · compact dots',
+          desc: 'One neutral-cool surface right below the black bar. Hollow blue thought ring + tiny semantic dots inline with key touched files, zero separate drawer bar or navy pill.',
+          single: () => `
+            ${PRIOR_TURN}
+            ${USER_BAR_SINGLE}
+            <details class="w1-block">
+              <summary>
+                <div class="w1-thought clamp-2"><span class="sdot thought"></span><span class="w1-time">6m 5s</span>${THOUGHT_TEXT}</div>
+                <div class="w1-meta">
+                  <span class="w1-counts"><span class="hi">${DOTS_SINGLE}</span> · styles.css, npm test</span>
+                  <span class="chev">▸</span>
+                </div>
+              </summary>
+              ${EXPANDED_SINGLE}
+            </details>
+            ${PROSE_SINGLE}
+          `,
+          multi: () => `
+            ${USER_BAR_MULTI}
+            <details class="w1-block">
+              <summary>
+                <div class="w1-thought clamp-2"><span class="sdot thought"></span><span class="w1-time">1m 28s</span>${M1_THOUGHT}</div>
+                <div class="w1-meta">
+                  <span class="w1-counts"><span class="hi">${DOTS_M1}</span> · output.txt, ego-browser</span>
+                  <span class="chev">▸</span>
+                </div>
+              </summary>
+              ${EXPANDED_M1}
+            </details>
+            <div class="prose-compact">Uploading the 4:3 and 3:4 real-photo covers, gallery photos, and cutaway diagram to Step 2 now.</div>
+            <details class="w1-block">
+              <summary>
+                <div class="w1-thought clamp-2"><span class="live-pulse"></span><span class="w1-time">57.6s</span>${M2_THOUGHT}</div>
+                <div class="w1-meta">
+                  <span class="w1-counts"><span class="hi">${DOTS_M2}</span> · ego-browser</span>
+                  <span class="chev">▸</span>
+                </div>
+              </summary>
+              ${EXPANDED_M2}
+            </details>
+          `,
+        },
+        {
+          id: 'W2',
+          name: 'W2 · Telemetry-First Receipt',
+          tag: 'dots + time on top',
+          desc: 'One unified cool-gray sheet where the top line packs duration + compact semantic dots side-by-side, with the thought quietly underneath and zero inner borders.',
+          single: () => `
+            ${PRIOR_TURN}
+            ${USER_BAR_SINGLE}
+            <details class="w2-block">
+              <summary>
+                <div class="w2-head">
+                  <span class="w2-stats"><span class="sdot thought"></span><span class="dur">6m 5s</span> · ${DOTS_SINGLE}</span>
+                  <span class="chev">▸</span>
+                </div>
+                <div class="w2-thought clamp-2">${THOUGHT_TEXT}</div>
+                <div class="w2-files clamp-1">styles.css · app.js · version.ts · npm test</div>
+              </summary>
+              ${EXPANDED_SINGLE}
+            </details>
+            ${PROSE_SINGLE}
+          `,
+          multi: () => `
+            ${USER_BAR_MULTI}
+            <details class="w2-block">
+              <summary>
+                <div class="w2-head">
+                  <span class="w2-stats"><span class="sdot thought"></span><span class="dur">1m 28s</span> · ${DOTS_M1}</span>
+                  <span class="chev">▸</span>
+                </div>
+                <div class="w2-thought clamp-2">${M1_THOUGHT}</div>
+              </summary>
+              ${EXPANDED_M1}
+            </details>
+            <div class="prose-compact">Uploading the 4:3 and 3:4 real-photo covers, gallery photos, and cutaway diagram to Step 2 now.</div>
+            <details class="w2-block">
+              <summary>
+                <div class="w2-head">
+                  <span class="w2-stats"><span class="sdot thought"></span><span class="dur">57.6s</span> · ${DOTS_M2}</span>
+                  <span class="chev">▸</span>
+                </div>
+                <div class="w2-thought clamp-2">${M2_THOUGHT}</div>
+              </summary>
+              ${EXPANDED_M2}
+            </details>
+          `,
+        },
+        {
+          id: 'W3',
+          name: 'W3 · Inset Quiet Well',
+          tag: '1 discrete block on white',
+          desc: 'One softly inset rounded well on the white canvas with breathing room under the black bar — thought + right-aligned duration on top, compact semantic dots along the bottom.',
+          single: () => `
+            ${PRIOR_TURN}
+            ${USER_BAR_SINGLE}
+            <div class="w3-wrap">
+              <details class="w3-block">
+                <summary>
+                  <div class="w3-top">
+                    <div class="w3-thought clamp-2"><span class="sdot thought"></span>${THOUGHT_TEXT}</div>
+                    <span class="w3-time">6m 5s</span>
+                  </div>
+                  <div class="w3-foot">
+                    <span class="clamp-1">${DOTS_SINGLE} · styles.css, npm test</span>
+                    <span class="chev">▸</span>
+                  </div>
+                </summary>
+                ${EXPANDED_SINGLE}
+              </details>
+            </div>
+            ${PROSE_SINGLE}
+          `,
+          multi: () => `
+            ${USER_BAR_MULTI}
+            <div class="w3-wrap">
+              <details class="w3-block">
+                <summary>
+                  <div class="w3-top">
+                    <div class="w3-thought clamp-2"><span class="sdot thought"></span>${M1_THOUGHT}</div>
+                    <span class="w3-time">1m 28s</span>
+                  </div>
+                  <div class="w3-foot">
+                    <span class="clamp-1">${DOTS_M1} · output.txt, ego-browser</span>
+                    <span class="chev">▸</span>
+                  </div>
+                </summary>
+                ${EXPANDED_M1}
+              </details>
+            </div>
+            <div class="prose-compact">Uploading the 4:3 and 3:4 real-photo covers, gallery photos, and cutaway diagram to Step 2 now.</div>
+            <div class="w3-wrap">
+              <details class="w3-block">
+                <summary>
+                  <div class="w3-top">
+                    <div class="w3-thought clamp-2"><span class="live-pulse"></span>${M2_THOUGHT}</div>
+                    <span class="w3-time">57.6s</span>
+                  </div>
+                  <div class="w3-foot">
+                    <span class="clamp-1">${DOTS_M2} · ego-browser</span>
+                    <span class="chev">▸</span>
+                  </div>
+                </summary>
+                ${EXPANDED_M2}
+              </details>
+            </div>
+          `,
+        },
+        {
+          id: 'W4',
+          name: 'W4 · Terminal-Glyph Tree',
+          tag: 'native mono + dots',
+          desc: 'Whisper-light single wash with native mono ◦ / └ hierarchy and compact semantic color dots tucked onto the └ action branch — CLI-native, super light.',
+          single: () => `
+            ${PRIOR_TURN}
+            ${USER_BAR_SINGLE}
+            <details class="w4-block">
+              <summary>
+                <div class="w4-line">
+                  <span class="w4-glyph"><span class="sdot thought" style="margin:0"></span></span>
+                  <div class="w4-thought clamp-2">6m 5s · ${THOUGHT_TEXT}</div>
+                  <span class="chev">▸</span>
+                </div>
+                <div class="w4-line w4-sub">
+                  <span class="w4-glyph">└</span>
+                  <div class="clamp-1">${DOTS_SINGLE} · styles.css, npm test</div>
+                  <span class="w4-expand-hint">+25</span>
+                </div>
+              </summary>
+              ${EXPANDED_SINGLE}
+            </details>
+            ${PROSE_SINGLE}
+          `,
+          multi: () => `
+            ${USER_BAR_MULTI}
+            <details class="w4-block">
+              <summary>
+                <div class="w4-line">
+                  <span class="w4-glyph"><span class="sdot thought" style="margin:0"></span></span>
+                  <div class="w4-thought clamp-2">1m 28s · ${M1_THOUGHT}</div>
+                  <span class="chev">▸</span>
+                </div>
+                <div class="w4-line w4-sub">
+                  <span class="w4-glyph">└</span>
+                  <div class="clamp-1">${DOTS_M1} · output.txt, ego-browser</div>
+                  <span class="w4-expand-hint">+5</span>
+                </div>
+              </summary>
+              ${EXPANDED_M1}
+            </details>
+            <div class="prose-compact">Uploading the 4:3 and 3:4 real-photo covers, gallery photos, and cutaway diagram to Step 2 now.</div>
+            <details class="w4-block">
+              <summary>
+                <div class="w4-line">
+                  <span class="w4-glyph"><span class="live-pulse" style="margin:0"></span></span>
+                  <div class="w4-thought clamp-2">57.6s · ${M2_THOUGHT}</div>
+                  <span class="chev">▸</span>
+                </div>
+                <div class="w4-line w4-sub">
+                  <span class="w4-glyph">└</span>
+                  <div class="clamp-1">${DOTS_M2} · ego-browser</div>
+                  <span class="w4-expand-hint">live</span>
+                </div>
+              </summary>
+              ${EXPANDED_M2}
+            </details>
+          `,
+        },
+        {
+          id: 'W5',
+          name: 'W5 · Aligned Mono Spec Grid',
+          tag: '2-col grid + dots',
+          desc: 'One unified neutral band with a 2-column monospace grid (thought / actions). Strict column alignment + tiny semantic dots give fast scannability without pills or double borders.',
+          single: () => `
+            ${PRIOR_TURN}
+            ${USER_BAR_SINGLE}
+            <details class="w5-block">
+              <summary>
+                <div class="w5-grid">
+                  <span class="w5-k"><span class="sdot thought"></span>6m 5s</span>
+                  <div class="w5-v clamp-2">${THOUGHT_TEXT}</div>
+                  <span class="w5-k">actions</span>
+                  <div class="w5-v-muted">
+                    <span class="clamp-1">${DOTS_SINGLE} · styles.css, npm test</span>
+                    <span class="chev">▸</span>
+                  </div>
+                </div>
+              </summary>
+              ${EXPANDED_SINGLE}
+            </details>
+            ${PROSE_SINGLE}
+          `,
+          multi: () => `
+            ${USER_BAR_MULTI}
+            <details class="w5-block">
+              <summary>
+                <div class="w5-grid">
+                  <span class="w5-k"><span class="sdot thought"></span>1m 28s</span>
+                  <div class="w5-v clamp-2">${M1_THOUGHT}</div>
+                  <span class="w5-k">actions</span>
+                  <div class="w5-v-muted">
+                    <span class="clamp-1">${DOTS_M1} · output.txt, ego-browser</span>
+                    <span class="chev">▸</span>
+                  </div>
+                </div>
+              </summary>
+              ${EXPANDED_M1}
+            </details>
+            <div class="prose-compact">Uploading the 4:3 and 3:4 real-photo covers, gallery photos, and cutaway diagram to Step 2 now.</div>
+            <details class="w5-block">
+              <summary>
+                <div class="w5-grid">
+                  <span class="w5-k"><span class="live-pulse"></span>57.6s</span>
+                  <div class="w5-v clamp-2">${M2_THOUGHT}</div>
+                  <span class="w5-k">actions</span>
+                  <div class="w5-v-muted">
+                    <span class="clamp-1">${DOTS_M2} · ego-browser</span>
+                    <span class="chev">▸</span>
+                  </div>
+                </div>
+              </summary>
+              ${EXPANDED_M2}
+            </details>
+          `,
+        },
+        {
+          id: 'W6',
+          name: 'W6 · Dark-Docked Work Slab',
+          tag: 'dark slab + bright dots',
+          desc: 'Work summary docked right onto the dark prompt bar with crisp bright semantic dots (blue/green/amber pop cleanly on dark slate). Leaves the rest of the screen pure white prose.',
+          single: () => `
+            ${PRIOR_TURN}
+            <div class="w6-turn-header">
+              <div class="w6-prompt">
+                <span class="caret">&gt;</span>
+                <div>no continue forwards, lets' do h3 max signal contrast, and also have terminal and prism fonts be exaclty the same size and style, *exactly*</div>
+              </div>
+              <details class="w6-dock">
+                <summary>
+                  <div class="w6-dock-row">
+                    <span class="w6-dock-stat"><span class="sdot thought"></span>6m 5s · ${DOTS_SINGLE} · styles.css</span>
+                    <span class="chev">▸</span>
+                  </div>
+                  <div class="w6-dock-thought clamp-1">${THOUGHT_TEXT}</div>
+                </summary>
+                ${EXPANDED_SINGLE}
+              </details>
+            </div>
+            ${PROSE_SINGLE}
+          `,
+          multi: () => `
+            <div class="w6-turn-header">
+              <div class="w6-prompt">
+                <span class="caret">&gt;</span>
+                <div>hmm nothing was uploaded and i don't see the verification ca try again</div>
+              </div>
+              <details class="w6-dock">
+                <summary>
+                  <div class="w6-dock-row">
+                    <span class="w6-dock-stat"><span class="sdot thought"></span>1m 28s · ${DOTS_M1} · output.txt</span>
+                    <span class="chev">▸</span>
+                  </div>
+                  <div class="w6-dock-thought clamp-1">${M1_THOUGHT}</div>
+                </summary>
+                ${EXPANDED_M1}
+              </details>
+            </div>
+            <div class="prose-compact">Uploading the 4:3 and 3:4 real-photo covers, gallery photos, and cutaway diagram to Step 2 now.</div>
+            <details class="w6-mid-block">
+              <summary>
+                <div class="w2-head">
+                  <span class="w2-stats"><span class="sdot thought"></span><span class="dur">57.6s</span> · ${DOTS_M2} · ego-browser</span>
+                  <span class="chev">▸</span>
+                </div>
+                <div class="w2-thought clamp-1">${M2_THOUGHT}</div>
+              </summary>
+              ${EXPANDED_M2}
+            </details>
+          `,
+        },
+      ];
+
+      function phoneShell(innerSingle, innerMulti) {
+        return `
+          <div class="phone">
+            <div class="phone-top">
+              <div class="phone-nav">
+                <span>&lt; Team</span>
+                <span class="phone-ws">● Relay</span>
+                <span style="opacity:0">Team</span>
+              </div>
+              <div class="phone-toolbar">
+                <div class="key-row">
+                  <span class="kbtn">Enter</span>
+                  <span class="kbtn">Esc</span>
+                  <span class="kbtn c">^C</span>
+                  <span class="kbtn">Tab</span>
+                </div>
+                <div class="mode-pill">
+                  <span>Classic</span>
+                  <span class="on">Prism</span>
+                </div>
+              </div>
+            </div>
+            <div class="viewport" data-scenario="single">${innerSingle}</div>
+            <div class="viewport" data-scenario="multi">${innerMulti}</div>
+            <div class="phone-bottom">
+              <span>&gt; Message Relay…</span>
+              <span>Neon · auto · 4%</span>
+            </div>
+          </div>
+        `;
+      }
+
+      const grid = document.getElementById('grid');
+      grid.innerHTML = MODELS.map(
+        (m) => `
+          <section class="column">
+            <div class="col-meta">
+              <div class="col-title">
+                <span>${m.name}</span>
+                <span class="col-tag">${m.tag}</span>
+              </div>
+              <p class="col-desc">${m.desc}</p>
+            </div>
+            ${phoneShell(m.single(), m.multi())}
+          </section>
+        `,
+      ).join('');
+
+      document.querySelectorAll('[data-set-scenario]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          document.body.dataset.activeScenario = btn.dataset.setScenario;
+          document
+            .querySelectorAll('[data-set-scenario]')
+            .forEach((b) => b.classList.toggle('active', b === btn));
+        });
+      });
+
+      document.querySelectorAll('[data-set-density]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          document.body.dataset.dotDensity = btn.dataset.setDensity;
+          document
+            .querySelectorAll('[data-set-density]')
+            .forEach((b) => b.classList.toggle('active', b === btn));
+        });
+      });
+
+      document.querySelectorAll('[data-set-theme]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          document.body.classList.toggle('dark-page', btn.dataset.setTheme === 'dark');
+          document
+            .querySelectorAll('[data-set-theme]')
+            .forEach((b) => b.classList.toggle('active', b === btn));
+        });
+      });
+
+      let allExpanded = false;
+      const toggleAllBtn = document.getElementById('toggleAllBtn');
+      toggleAllBtn.addEventListener('click', () => {
+        allExpanded = !allExpanded;
+        document.querySelectorAll('details').forEach((d) => {
+          d.open = allExpanded;
+        });
+        toggleAllBtn.textContent = allExpanded ? 'Collapse all blocks' : 'Expand all blocks';
+      });
+    </script>
+  </body>
+</html>
