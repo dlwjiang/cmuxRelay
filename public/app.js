@@ -1,6 +1,6 @@
 const $ = (id) => document.getElementById(id);
 
-const UI_VERSION = 'v40';
+const UI_VERSION = 'v46';
 const VALID_THEMES = ['light', 'dark'];
 const VALID_RENDER_MODES = ['classic', 'prism'];
 const THEME_COLORS = {
@@ -1558,7 +1558,6 @@ function matchesFilter(ws, query) {
 }
 
 function buildAttentionCard(ws) {
-  const primary = pickPrimarySurface(ws);
   const agentKind = getAgentKind(ws);
   const summary = getWorkspaceSummaryText(ws);
   const rel = getWorkspaceTimestamp(ws);
@@ -1588,14 +1587,13 @@ function buildAttentionCard(ws) {
     idWrap.append(badge);
   }
 
-  const right = document.createElement('div');
-  right.className = 'card-meta-right mono';
-  const refBits = [];
-  if (primary?.title) refBits.push(primary.title);
-  if (rel) refBits.push(rel);
-  right.textContent = refBits.join(' · ');
-
-  top.append(idWrap, right);
+  top.append(idWrap);
+  if (rel) {
+    const right = document.createElement('div');
+    right.className = 'card-meta-right mono';
+    right.textContent = rel;
+    top.append(right);
+  }
 
   const summaryEl = document.createElement('p');
   summaryEl.className = 'card-summary';
@@ -1788,7 +1786,6 @@ function buildCompactRow(ws, isWorking) {
 
 function getWorkspaceRenderSignature(ws, kind) {
   const stats = getWorkspaceSurfaceStats(ws);
-  const primary = pickPrimarySurface(ws);
   return [
     kind,
     ws.ref,
@@ -1799,7 +1796,6 @@ function getWorkspaceRenderSignature(ws, kind) {
     getAgentKind(ws),
     getWorkspaceSummaryText(ws),
     getWorkspaceTimestamp(ws),
-    primary?.title || '',
     stats.total,
     stats.agents,
     stats.workingAgents,
@@ -3509,6 +3505,7 @@ const TP_PROSE_LIST_PARTS_RE = /^(\s*)(\d{1,3}[.)]|[•●▪◦‣⁃\-*])(\s+)
 const TP_PROSE_LIST_LEAD_RE = /^(\s*(?:\d{1,3}[.)]|[•●▪◦‣⁃\-*])\s+)([^:\n.!?]{2,40}?)(?::(?:\s|$)|\s+[—–-]\s+)/;
 const TP_PROSE_BODY_LEAD_RE = /^([^:\n.!?]{2,40}?)(?::(?:\s|$)|\s+[—–-]\s+)/;
 const TP_USER_PROMPT_RE = /^\s*([❯›>])(?:\s+([\s\S]*)|)$/;
+const TP_SHELL_PROMPT_RE = /^\s*(?:\([^)]+\)\s+)?[A-Za-z0-9._-]+@[A-Za-z0-9._-]+(?::[^\s%$#>]+|\s+[^\s%$#>]+)?\s*[%$#]\s+\S/;
 const TP_MD_CALLOUT_RE = /^\s*>\s*(?:\[![A-Z]+\]|(?:Note|Tip|Important|Warning|Caution)\s*:)/i;
 const TP_STATUS_FOOTER_RE = /^(?:[>❯›]\s*)?esc\s+to\s+cancel\b/i;
 const TP_INLINE_DIVIDER_RE = /^[─━═┄┅┈┉]{3,}\s+(.+?)(?:\s+[─━═┄┅┈┉]{3,})?$/;
@@ -3605,8 +3602,14 @@ function resolvePrismEffectiveRoles(visible) {
     const text = typeof b.text === 'string' ? b.text : '';
     const trimmed = text.trim();
 
+    if (r === 'banner' || b.preformatted) {
+      roles[i] = 'banner';
+      continue;
+    }
     if (r === 'user_turn' || r === 'prompt') {
-      if (TP_STATUS_FOOTER_RE.test(trimmed)) {
+      if (b.promptKind === 'shell' || (r === 'prompt' && TP_SHELL_PROMPT_RE.test(text))) {
+        roles[i] = 'shell_prompt';
+      } else if (b.promptKind !== 'agent' && TP_STATUS_FOOTER_RE.test(trimmed)) {
         roles[i] = 'status_footer';
       } else {
         roles[i] = 'user_turn';
@@ -3622,6 +3625,13 @@ function resolvePrismEffectiveRoles(visible) {
       ) {
         // Guard against mid-list bullets containing "·" misclassified as @hud
         roles[i] = 'list_item';
+      } else if (
+        i < visible.length - 5 &&
+        TP_USER_PROMPT_RE.test(text) &&
+        !TP_STATUS_FOOTER_RE.test(trimmed) &&
+        trimmed.replace(/^\s*[❯›>]\s*/, '').trim().length > 0
+      ) {
+        roles[i] = 'user_turn';
       } else {
         roles[i] = 'status_footer';
       }
@@ -4186,6 +4196,8 @@ function computePrismIndentLevels(visible, effectiveRoles) {
       if (
         r === 'user_turn' ||
         r === 'prompt' ||
+        r === 'shell_prompt' ||
+        r === 'banner' ||
         r === 'thought' ||
         r === 'thought_inline' ||
         r === 'tool_call' ||
@@ -4281,10 +4293,15 @@ function isPrismDuplicateDockedFooter(block, isNearEnd, hasOtherContent = false)
   return false;
 }
 
+function formatTermPrismModelLabel(model) {
+  if (!model || model === 'v6-tiny') return 'TermPrism v6.1-tiny';
+  return `TermPrism ${model}`;
+}
+
 function renderPrismLoading(message) {
   if (!els.prismOutput) return;
   appState.prismShowingPlaceholder = true;
-  els.prismOutput.innerHTML = `<div class="tp-state-card" role="status" aria-live="polite"><div class="tp-state-head"><span class="inline-spinner" aria-hidden="true"></span><span>${escapeHtml(message || 'Structuring terminal with TermPrism v5…')}</span></div><span class="muted">Running local ONNX inference on your Mac bridge.</span></div>`;
+  els.prismOutput.innerHTML = `<div class="tp-state-card" role="status" aria-live="polite"><div class="tp-state-head"><span class="inline-spinner" aria-hidden="true"></span><span>${escapeHtml(message || `Structuring terminal with ${formatTermPrismModelLabel(appState.termprismStatus?.model)}…`)}</span></div><span class="muted">Running local ONNX inference on your Mac bridge.</span></div>`;
 }
 
 function renderPrismError(message) {
@@ -4358,17 +4375,6 @@ function renderPrismBlocks(blocks, stats, surfaceKey) {
 
   const effectiveRoles = resolvePrismEffectiveRoles(visible);
   const indentLevels = computePrismIndentLevels(visible, effectiveRoles);
-  let lastUserTurnIdx = -1;
-  for (let i = visible.length - 1; i >= 0; i--) {
-    const r = effectiveRoles[i];
-    if (r === 'user_turn' || r === 'prompt') {
-      const stripped = (visible[i]?.text || '').replace(/^\s*[❯›>$]\s*/, '').trim();
-      if (stripped.length > 0) {
-        lastUserTurnIdx = i;
-        break;
-      }
-    }
-  }
   const frag = document.createDocumentFragment();
   let checklistTreeOffset = 0;
   for (let i = 0; i < visible.length; i++) {
@@ -4376,9 +4382,24 @@ function renderPrismBlocks(blocks, stats, surfaceKey) {
     const role = effectiveRoles[i] || 'prose';
     const text = typeof b.text === 'string' ? b.text : '';
     const detailKey = getPrismBlockDetailKey(surfaceKey, b, i);
-    const isPriorTurn = lastUserTurnIdx > 0 && i < lastUserTurnIdx;
     if (role !== 'checklist_item') {
       checklistTreeOffset = 0;
+    }
+
+    if (role === 'banner') {
+      const pre = document.createElement('pre');
+      pre.className = 'tp-block tp-banner';
+      pre.innerHTML = renderPrismSpansHtml(text, b.spans, b.ansiStyles);
+      frag.appendChild(pre);
+      continue;
+    }
+
+    if (role === 'shell_prompt') {
+      const el = document.createElement('div');
+      el.className = 'tp-block tp-shell-prompt';
+      el.innerHTML = renderPrismSpansHtml(text, b.spans, b.ansiStyles);
+      frag.appendChild(el);
+      continue;
     }
 
     if (role === 'user_turn' || role === 'prompt') {
@@ -4395,7 +4416,7 @@ function renderPrismBlocks(blocks, stats, surfaceKey) {
         el.className = 'tp-block tp-prompt tp-prompt-empty';
         el.innerHTML = `<span class="tp-prompt-caret" aria-hidden="true">${escapeHtml(caret)}</span>`;
       } else {
-        el.className = isPriorTurn ? 'tp-block tp-prompt is-prior-turn' : 'tp-block tp-prompt';
+        el.className = 'tp-block tp-prompt';
         const bodyHtml = renderPrismSpansHtml(cleaned, shiftedSpans, shiftedAnsi);
         const tsHtml = b.timestamp ? `<span class="tp-prompt-ts">${escapeHtml(b.timestamp)}</span>` : '';
         el.innerHTML =
@@ -4606,9 +4627,7 @@ function renderPrismBlocks(blocks, stats, surfaceKey) {
 
       if (!canExpand) {
         const el = document.createElement('div');
-        el.className = isPriorTurn
-          ? 'tp-block tp-work-block is-static is-prior-turn'
-          : 'tp-block tp-work-block is-static';
+        el.className = 'tp-block tp-work-block is-static';
         el.innerHTML = thoughtHtml;
         frag.appendChild(el);
         i = j - 1;
@@ -4616,7 +4635,7 @@ function renderPrismBlocks(blocks, stats, surfaceKey) {
       }
 
       const work = document.createElement('details');
-      work.className = isPriorTurn ? 'tp-block tp-work-block is-prior-turn' : 'tp-block tp-work-block';
+      work.className = 'tp-block tp-work-block';
       const workKey = `${surfaceKey || ''}|work|${i}|${(b.text || '').slice(0, 48)}`;
       const savedOpen = prismDetailsState.get(workKey);
       work.open = savedOpen !== undefined ? savedOpen : false;
@@ -4875,9 +4894,6 @@ function renderPrismBlocks(blocks, stats, surfaceKey) {
       }
       p.innerHTML = `${metaHtml}${renderPrismProseHtml(text, b.spans, b.ansiStyles)}`;
     }
-    if (isPriorTurn) {
-      p.classList.add('is-prior-turn');
-    }
     frag.appendChild(p);
   }
 
@@ -4886,7 +4902,7 @@ function renderPrismBlocks(blocks, stats, surfaceKey) {
     caption.className = 'tp-footer-caption';
     const ms = typeof stats.timingMs === 'number' ? `${Math.round(stats.timingMs)} ms` : '';
     const bits = [
-      `TermPrism ${stats.model || 'v5'}`,
+      formatTermPrismModelLabel(stats.model),
       `${visible.length} ${visible.length === 1 ? 'block' : 'blocks'}`,
       stats.cacheHit ? 'cached' : ms,
     ].filter(Boolean);
@@ -4960,8 +4976,9 @@ async function requestPrismParseForCurrentSurface({ forceSetup = false } = {}) {
     }
 
     if (!status?.available) {
-      renderPrismLoading('Downloading TermPrism v5 (2.88 MB)…');
-      showToast('Downloading TermPrism v5 on your Mac…');
+      const modelLabel = formatTermPrismModelLabel(status?.model);
+      renderPrismLoading(`Downloading ${modelLabel} (2.88 MB)…`);
+      showToast(`Downloading ${modelLabel} on your Mac…`);
       const setupRes = await apiFetch('/api/termprism/setup', {
         method: 'POST',
         signal: ac.signal,
@@ -4971,7 +4988,7 @@ async function requestPrismParseForCurrentSurface({ forceSetup = false } = {}) {
       if (!setupRes?.available) {
         throw new Error(setupRes?.error || 'TermPrism assets could not be installed');
       }
-      showToast('TermPrism v5 ready');
+      showToast(`${formatTermPrismModelLabel(setupRes?.model || status?.model)} ready`);
     }
 
     if (
@@ -5076,7 +5093,7 @@ async function setRenderMode(nextMode) {
   if (cached && Array.isArray(cached.blocks) && cached.blocks.length > 0) {
     renderPrismBlocks(cached.blocks, cached.stats, cacheKey);
   } else {
-    renderPrismLoading('Structuring terminal with TermPrism v5…');
+    renderPrismLoading(`Structuring terminal with ${formatTermPrismModelLabel(appState.termprismStatus?.model)}…`);
   }
 
   if (appState.selectedSurface) {
@@ -5868,7 +5885,7 @@ function openSurface(workspaceRef, surfaceRef) {
     if (cachedPrism && Array.isArray(cachedPrism.blocks) && cachedPrism.blocks.length > 0) {
       renderPrismBlocks(cachedPrism.blocks, cachedPrism.stats, cacheKey);
     } else {
-      renderPrismLoading('Structuring terminal with TermPrism v5…');
+      renderPrismLoading(`Structuring terminal with ${formatTermPrismModelLabel(appState.termprismStatus?.model)}…`);
       if (cachedLines && cachedLines.length > 0) {
         void requestPrismParseForCurrentSurface();
       }

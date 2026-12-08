@@ -39,7 +39,7 @@ const ORT_REQUIRED_FILES = [
 const MAX_SURFACES = 8;
 const MAX_RESULT_CACHE = 24;
 const MAX_INPUT_CHARS = 160_000;
-const RUNTIME_VERSION_FALLBACK = '5.0.0';
+const RUNTIME_VERSION_FALLBACK = '6.0.0';
 const WORKER_COLD_TIMEOUT_MS = 15_000;
 const WORKER_WARM_TIMEOUT_MS = 10_000;
 const WORKER_DISPOSE_GRACE_MS = 600;
@@ -169,6 +169,10 @@ function sanitizeBlock(raw: Record<string, unknown>): TermPrismBlock {
   if (typeof raw.indent === 'number' && Number.isFinite(raw.indent) && raw.indent > 0) {
     block.indent = Math.min(32, Math.round(raw.indent));
   }
+  if (raw.promptKind === 'agent' || raw.promptKind === 'shell') {
+    block.promptKind = raw.promptKind;
+  }
+  if (raw.preformatted) block.preformatted = true;
   if (raw.hasBg) block.hasBg = true;
   if (raw.bgKind === 'neutral' || raw.bgKind === 'chromatic' || raw.bgKind === 'none') {
     if (raw.bgKind !== 'none') {
@@ -324,7 +328,7 @@ export class TermPrismManager {
 
   constructor(options: TermPrismManagerOptions = {}) {
     this.explicitDir = options.assetsDir?.trim() ? path.resolve(options.assetsDir.trim()) : undefined;
-    this.model = normalizeTermPrismModel(options.model || 'v5-tiny') as TermPrismModelId;
+    this.model = normalizeTermPrismModel(options.model || 'v6-tiny') as TermPrismModelId;
     this.modelFile = TERMPRISM_MODELS[this.model].filename;
     this.workerTimeoutOverrideMs = options.workerTimeoutMs;
   }

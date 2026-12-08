@@ -11,7 +11,7 @@ const {
   tokenizerPath,
   assets,
   maxSurfaces = 8,
-  runtimeVersionFallback = '5.0.0',
+  runtimeVersionFallback = '6.0.0',
 } = workerData;
 
 let runtimeMod = null;
@@ -83,14 +83,15 @@ function getOrCreateStream(surfaceKey, paneWidth) {
       streamWidths.delete(oldest);
     }
   }
+  const isV6 = (engine.irVersion ?? 4) >= 6;
   const stream = new runtimeMod.TermPrismStream(engine, {
     paneWidth,
     inputMode: 'transcript',
     dropAnsi: false,
     spanMode: 'auto',
-    windowTokens: 512,
-    strideTokens: 384,
-    singlePassLimit: 512,
+    windowTokens: isV6 ? 1024 : 512,
+    strideTokens: isV6 ? 768 : 384,
+    singlePassLimit: isV6 ? 1024 : 512,
   });
   streams.set(surfaceKey, stream);
   streamWidths.set(surfaceKey, paneWidth);

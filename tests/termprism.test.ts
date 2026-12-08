@@ -139,7 +139,7 @@ test('TermPrismManager reports unavailable cleanly when TERMPRISM_DIR is empty',
     assert.equal(status.ok, true);
     assert.equal(status.available, false);
     assert.equal(status.loaded, false);
-    assert.equal(status.model, 'v5-tiny');
+    assert.equal(status.model, 'v6-tiny');
 
     const badRes = await dispatch(bridge, '/api/termprism/parse', {
       method: 'POST',
@@ -201,9 +201,9 @@ test('TermPrismManager runs real local ONNX inference, incremental caching, and 
     const parsed = JSON.parse(parseRes.body);
     assert.equal(parsed.ok, true);
     assert.ok(Array.isArray(parsed.blocks) && parsed.blocks.length >= 3);
-    assert.equal(parsed.irVersion, 5);
-    assert.equal(parsed.stats.model, 'v5-tiny');
-    assert.equal(parsed.stats.irVersion, 5);
+    assert.equal(parsed.irVersion, 6);
+    assert.equal(parsed.stats.model, 'v6-tiny');
+    assert.equal(parsed.stats.irVersion, 6);
     assert.equal(parsed.stats.cacheHit, false);
 
     // 2. Second identical parse hits result cache immediately
@@ -243,9 +243,9 @@ test('TermPrismManager runs real local ONNX inference, incremental caching, and 
     assert.ok(prismFrame, 'Expected prism SSE frame');
     const prismData = prismFrame.data as { surfaceRef: string; irVersion?: number; blocks: unknown[]; stats: { model: string } };
     assert.equal(prismData.surfaceRef, 'surface:1');
-    assert.equal(prismData.irVersion, 5);
+    assert.equal(prismData.irVersion, 6);
     assert.ok(Array.isArray(prismData.blocks) && prismData.blocks.length > 0);
-    assert.equal(prismData.stats.model, 'v5-tiny');
+    assert.equal(prismData.stats.model, 'v6-tiny');
 
     // 4. Toggle prism off then back on via POST /api/events/select fast path
     const offRes = await dispatch(bridge, '/api/events/select', {
@@ -440,11 +440,11 @@ test('TermPrism propagates paneWidth, strips composer rails at wide widths, and 
       'Expected resized 160-col SSE prism output to strip composer rails'
     );
 
-    // 4. v5-tiny emits native @list_item blocks and preserves rules inside fenced code blocks
+    // 4. v6-tiny emits native @list_item blocks and preserves rules inside fenced code blocks
     const listAndFenceSample = [
       'Here is the summary:',
       '1. Runtime sync: Pulled canonical runtime with diff/fence preservation.',
-      '2. Model upgrade: Switched default ONNX weights to v5-tiny.',
+      '2. Model upgrade: Switched default ONNX weights to v6-tiny.',
       '• Lead-in alpha: Verified sibling bullet boundaries.',
       '• Lead-in beta: Verified zero false widgets.',
       '```text',
@@ -453,25 +453,25 @@ test('TermPrism propagates paneWidth, strips composer rails at wide widths, and 
       '```',
     ].join('\n');
 
-    const v5Res = await dispatch(bridge, '/api/termprism/parse', {
+    const v6Res = await dispatch(bridge, '/api/termprism/parse', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
-        surface: 'surface:v5-lists',
+        surface: 'surface:v6-lists',
         text: listAndFenceSample,
         paneWidth: 100,
       }),
     });
-    assert.equal(v5Res.status, 200);
-    const v5Parsed = JSON.parse(v5Res.body) as {
+    assert.equal(v6Res.status, 200);
+    const v6Parsed = JSON.parse(v6Res.body) as {
       ok: boolean;
       irVersion?: number;
       blocks: Array<{ role: string; text: string; listItem?: { marker: string; ordered: boolean; level: number } }>;
       stats: { model: string };
     };
-    assert.equal(v5Parsed.stats.model, 'v5-tiny');
-    assert.equal(v5Parsed.irVersion, 5);
-    const listBlocks = v5Parsed.blocks.filter((b) => b.role === 'list_item');
+    assert.equal(v6Parsed.stats.model, 'v6-tiny');
+    assert.equal(v6Parsed.irVersion, 6);
+    const listBlocks = v6Parsed.blocks.filter((b) => b.role === 'list_item');
     assert.ok(
       listBlocks.some((b) => b.text.includes('1. Runtime sync:') && b.listItem?.ordered === true) &&
         listBlocks.some((b) => b.text.includes('2. Model upgrade:') && b.listItem?.ordered === true),
@@ -483,7 +483,7 @@ test('TermPrism propagates paneWidth, strips composer rails at wide widths, and 
       'Expected bullet list items to emit as @list_item blocks'
     );
     assert.ok(
-      v5Parsed.blocks.some(
+      v6Parsed.blocks.some(
         (b) => b.role === 'code_diff' && b.text.includes('────────────────────────────────────────')
       ),
       'Expected horizontal rule inside fenced code block to stay preserved as code_diff'
@@ -611,6 +611,143 @@ test('TermPrism propagates paneWidth, strips composer rails at wide widths, and 
     assert.equal(footerBlock.role, 'hud');
     assert.ok(!footerBlock.text.trimStart().startsWith('>'), 'Footer must not merge with bare > prompt');
     assert.ok(clParsed.hud && clParsed.hud.hints.some((h) => h.includes('esc to cancel')));
+
+    // 8. v6-tiny handles all 4 agy field regressions: bg-drop multi-line user_turn,
+    //    preformatted block-art splash banner, bare `>` exit-hint isolation, and shell promptKind.
+    const v6FieldSample = [
+      'davidjiang@David-J-Macbook Collab % agy',
+      '[TUN]',
+      '     ▄▄▄▄         Antigravity CLI 1.5.25',
+      '    ██▀▀██        dlwjiang@gmail.com (Google AI Ultra)',
+      '   ██    ██       Gemini 4 Neon (High)',
+      '  ▄██▄▄▄▄██▄      ~/Documents/GitHub/Collab',
+      '',
+      '\x1b[48;5;236m> so on the deployed thing i get\x1b[0m',
+      "  Loading 2.88 MB.. stuck there forever, is this b/c we're etyring to get from",
+      '  huggin face or sth?',
+      '',
+      '\x1b[2m○ Thought for 1m 17s\x1b[0m',
+      'Fixed the asset path.',
+      '',
+      '  >',
+      '',
+      '  Resume with -c (or command below):',
+      '  agy --conversation=db0a5d54-12d1-43a6-9857-ced9294b313a',
+    ].join('\n');
+    const v6FieldRes = await dispatch(bridge, '/api/termprism/parse', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        surface: 'surface:v6-field-repros',
+        text: v6FieldSample,
+        paneWidth: 80,
+      }),
+    });
+    assert.equal(v6FieldRes.status, 200);
+    const v6FieldParsed = JSON.parse(v6FieldRes.body) as {
+      ok: boolean;
+      irVersion?: number;
+      blocks: Array<{
+        role: string;
+        text: string;
+        promptKind?: 'agent' | 'shell';
+        preformatted?: boolean;
+      }>;
+    };
+    assert.equal(v6FieldParsed.irVersion, 6);
+    const shellBlock = v6FieldParsed.blocks.find((b) => b.text.includes('Collab % agy'));
+    assert.ok(shellBlock, 'Expected shell prompt block');
+    assert.equal(shellBlock.role, 'prompt');
+    assert.equal(shellBlock.promptKind, 'shell');
+
+    const bannerBlock = v6FieldParsed.blocks.find((b) => b.role === 'banner');
+    assert.ok(bannerBlock, 'Expected preformatted splash banner block');
+    assert.equal(bannerBlock.preformatted, true);
+    assert.ok(
+      bannerBlock.text.startsWith('     ▄▄▄▄         Antigravity CLI 1.5.25\n    ██▀▀██'),
+      `Expected preserved pyramid spacing in banner, got: ${JSON.stringify(bannerBlock.text)}`
+    );
+
+    const userTurnBlock = v6FieldParsed.blocks.find(
+      (b) => b.role === 'user_turn' && b.text.includes('so on the deployed thing i get')
+    );
+    assert.ok(userTurnBlock, 'Expected multi-line bg-drop user_turn block');
+    assert.equal(userTurnBlock.promptKind, 'agent');
+    assert.ok(
+      userTurnBlock.text.includes('Loading 2.88 MB..') && userTurnBlock.text.includes('huggin face or sth?'),
+      `Expected continuation lines merged into user_turn, got: ${JSON.stringify(userTurnBlock.text)}`
+    );
+
+    const resumeBlock = v6FieldParsed.blocks.find((b) => b.text.includes('Resume with -c'));
+    assert.ok(resumeBlock, 'Expected Resume with -c exit hint block');
+    assert.notEqual(resumeBlock.role, 'user_turn');
+    assert.notEqual(resumeBlock.role, 'prompt');
+
+    // 9. v6.1-tiny handles borderless-outer Unicode multi-line wrapped Markdown tables
+    //    (e.g. agy / Claude / Codex output) as a single structured table block with merged logical rows.
+    const wrappedTableSample = [
+      '  Existing Communities Worth Knowing (Mapped to Kanso SRS)',
+      '',
+      '  1. Core SRS & Flashcards (highest intent, strictest self-promo rules)',
+      '',
+      '  Subreddit          │ Size (approx.) │ Vibe & How to Approach',
+      '  ───────────────────┼────────────────┼─────────────────────────────────',
+      '  r/Anki             │ ~210k+         │ The center of gravity for SRS.',
+      '                     │                │ Never pitch an "Anki killer."',
+      '                     │                │ Lead with free standalone gifts',
+      '  r/spacedrepetition │ ~10-15k        │ Smaller, slower, and much more',
+      '                     │                │ open to non-Anki tools,',
+      '                     │                │ FSRS/RWKV scheduler discussions,',
+      '  r/medicalschoolanki│ ~175k+ / large │ Deep AnKing/AnkiHub territory.',
+      '  / r/Mcat           │                │ Only share backlog-recovery math',
+      '                     │                │ or the simulator — don\'t try to',
+      '                     │                │ convert them off Anki.',
+    ].join('\n');
+    const wrappedTableRes = await dispatch(bridge, '/api/termprism/parse', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        surface: 'surface:v61-wrapped-table',
+        text: wrappedTableSample,
+        paneWidth: 72,
+      }),
+    });
+    assert.equal(wrappedTableRes.status, 200);
+    const wrappedTableParsed = JSON.parse(wrappedTableRes.body) as {
+      ok: boolean;
+      irVersion?: number;
+      blocks: Array<{
+        role: string;
+        text: string;
+        table?: { headers: string[] | null; rows: string[][]; alignments: string[] } | null;
+      }>;
+      stats: { runtimeVersion: string };
+    };
+    assert.equal(wrappedTableParsed.irVersion, 6);
+    assert.equal(wrappedTableParsed.stats.runtimeVersion, '6.0.0');
+    const tableBlocks = wrappedTableParsed.blocks.filter((b) => b.role === 'table');
+    assert.equal(tableBlocks.length, 1, `Expected 1 table block, got ${tableBlocks.length}`);
+    assert.equal(
+      wrappedTableParsed.blocks.filter((b) => b.role === 'error' || b.role === 'code_diff').length,
+      0,
+      'Expected zero error/code_diff leakage on borderless-outer wrapped Markdown table'
+    );
+    assert.ok(tableBlocks[0].table, 'Expected parsed table metadata on wrapped Markdown table');
+    assert.deepEqual(tableBlocks[0].table.headers, [
+      'Subreddit',
+      'Size (approx.)',
+      'Vibe & How to Approach',
+    ]);
+    assert.equal(tableBlocks[0].table.rows.length, 3);
+    assert.equal(tableBlocks[0].table.rows[0][0], 'r/Anki');
+    assert.equal(tableBlocks[0].table.rows[0][1], '~210k+');
+    assert.ok(tableBlocks[0].table.rows[0][2].includes('Never pitch an "Anki killer."'));
+    assert.ok(tableBlocks[0].table.rows[0][2].includes('Lead with free standalone gifts'));
+    assert.equal(tableBlocks[0].table.rows[1][0], 'r/spacedrepetition');
+    assert.ok(tableBlocks[0].table.rows[1][2].includes('FSRS/RWKV scheduler discussions,'));
+    assert.equal(tableBlocks[0].table.rows[2][0], 'r/medicalschoolanki / r/Mcat');
+    assert.equal(tableBlocks[0].table.rows[2][1], '~175k+ / large');
+    assert.ok(tableBlocks[0].table.rows[2][2].includes('convert them off Anki.'));
 
     sse.req.destroy();
   } finally {

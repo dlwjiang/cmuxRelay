@@ -14,7 +14,7 @@
  *   7. Constant-time incremental streaming runner (`TermPrismStream`) bit-exact with batch oracle
  */
 
-export const RUNTIME_VERSION = "5.0.0";
+export const RUNTIME_VERSION = "6.0.0";
 
 export const PAD_ID = 0;
 export const UNK_ID = 1;
@@ -40,6 +40,7 @@ export const ROLES = [
   "chrome",
 ];
 export const ROLES_V5 = [...ROLES, "user_turn", "hud"];
+export const ROLES_V6 = [...ROLES_V5, "banner"];
 export const ACTIONS = [
   "KEEP",
   "STRIP_CHROME",
@@ -917,6 +918,104 @@ export function encodeDocument(
  * into internal continuation packets with exact character offsets so zero characters are clipped
  * and no spurious newline is manufactured).
  */
+const V6_BLOCK_ART_SINGLE_RE = /[\u2580-\u259F]/;
+
+function computeBlockArtDensity(plainChars) {
+  let ns = 0;
+  let art = 0;
+  for (let i = 0; i < plainChars.length; i++) {
+    const ch = plainChars[i];
+    if (ch === " " || ch === "\t") continue;
+    ns++;
+    if (V6_BLOCK_ART_SINGLE_RE.test(ch)) art++;
+  }
+  if (ns === 0 || art === 0) return 0.0;
+  return Math.min(1.0, (art / ns) * 3.0);
+}
+
+/**
+ * Populate cross-line geometric/ANSI context features aux[16..19] for 20-dim v6 models:
+ *   16: dist_from_bottom_norm = min(1.0, nonBlankLinesBelow / 8.0)
+ *   17: block_art_density     = min(1.0, (blockArtChars / max(1, nonSpaceChars)) * 3.0) (already set per line)
+ *   18: prev_line_bg_kind     = +1.0 neutral bg on prev line (>=40% non-space), -1.0 chromatic, 0.0 none
+ *   19: blank_gap_above       = 1.0 if lineIdx === 0 or immediately preceding line is blank, else 0.0
+ */
+export function populateV6ContextFeats(packets, { dropAnsi = false } = {}) {
+  if (!packets || packets.length === 0) return packets;
+  const firstFeat = packets[0].auxFeats && packets[0].auxFeats[0];
+  if (!firstFeat || firstFeat.length < 20) return packets;
+
+  // Group packets by lineIdx (handles multi-chunk lines cleanly)
+  const lineGroups = [];
+  let curLi = -1;
+  for (let pi = 0; pi < packets.length; pi++) {
+    const p = packets[pi];
+    if (p.lineIdx !== curLi) {
+      curLi = p.lineIdx;
+      lineGroups.push([p]);
+    } else {
+      lineGroups[lineGroups.length - 1].push(p);
+    }
+  }
+  const nLines = lineGroups.length;
+  const isBlank = new Uint8Array(nLines);
+  const lineBgKind = new Float32Array(nLines);
+  for (let i = 0; i < nLines; i++) {
+    const p0 = lineGroups[i][0];
+    const plain = p0.plain || "";
+    if (!plain.trim()) {
+      isBlank[i] = 1;
+      continue;
+    }
+    if (!dropAnsi && p0.charBgFlags && p0.charBgKinds && p0.plainChars) {
+      let ns = 0;
+      let neu = 0;
+      let chr = 0;
+      const chars = p0.plainChars;
+      const bgF = p0.charBgFlags;
+      const bgK = p0.charBgKinds;
+      const len = Math.min(chars.length, bgF.length, bgK.length);
+      for (let c = 0; c < len; c++) {
+        if (chars[c] === " " || chars[c] === "\t") continue;
+        ns++;
+        if (bgF[c]) {
+          if (bgK[c] < 0) chr++;
+          else neu++;
+        }
+      }
+      if (ns > 0 && (neu + chr) / ns >= 0.4) {
+        lineBgKind[i] = neu >= chr ? 1.0 : -1.0;
+      }
+    }
+  }
+
+  const nbBelow = new Int32Array(nLines);
+  let cnt = 0;
+  for (let i = nLines - 1; i >= 0; i--) {
+    nbBelow[i] = cnt;
+    if (!isBlank[i]) cnt++;
+  }
+
+  for (let i = 0; i < nLines; i++) {
+    const distBot = Math.min(1.0, nbBelow[i] / 8.0);
+    const prevBg = i > 0 ? lineBgKind[i - 1] : 0.0;
+    const gapAbove = i === 0 || isBlank[i - 1] === 1 ? 1.0 : 0.0;
+    const grp = lineGroups[i];
+    for (let k = 0; k < grp.length; k++) {
+      const af = grp[k].auxFeats;
+      for (let ti = 0; ti < af.length; ti++) {
+        const f = af[ti];
+        if (f && f.length >= 20) {
+          f[16] = distBot;
+          f[18] = prevBg;
+          f[19] = gapAbove;
+        }
+      }
+    }
+  }
+  return packets;
+}
+
 export function encodeParsedLineToPackets(
   tokenizer,
   parsed,
@@ -943,6 +1042,8 @@ export function encodeParsedLineToPackets(
   const lineFgHueVals = dropAnsi ? null : fgHueVals;
   const wantBgFeat = auxDim >= 13;
   const wantV5AnsiFeats = auxDim >= 16;
+  const wantV6ContextFeats = auxDim >= 20;
+  const blockArtDensity = wantV6ContextFeats ? computeBlockArtDensity(plainChars) : 0.0;
   const lineLen = plainChars.length;
   let indent = 0;
   while (indent < lineLen && plainChars[indent] === " ") indent++;
@@ -957,6 +1058,7 @@ export function encodeParsedLineToPackets(
     const emptyFeat = [lenRatio, lenRatio, lenRatio, hasWidth, indentRatio, 1.0, 1.0, 0, 0, 0, 0, 0];
     if (wantBgFeat) emptyFeat.push(0);
     if (wantV5AnsiFeats) emptyFeat.push(0, 0, 0);
+    if (wantV6ContextFeats) emptyFeat.push(1.0, 0.0, 0.0, 0.0);
     packets.push({
       lineIdx,
       chunkIdx: 0,
@@ -1007,6 +1109,7 @@ export function encodeParsedLineToPackets(
       ];
       if (wantBgFeat) feat.push(bg);
       if (wantV5AnsiFeats) feat.push(dg, fh, bk);
+      if (wantV6ContextFeats) feat.push(1.0, blockArtDensity, 0.0, 0.0);
       auxFeats.push(feat);
       charSpans.push([c0, c1]);
     }
@@ -1043,6 +1146,7 @@ export function encodeParsedLineToPackets(
       ];
       if (wantBgFeat) nlFeat.push(lastBg);
       if (wantV5AnsiFeats) nlFeat.push(lastDg, lastFh, lastBk);
+      if (wantV6ContextFeats) nlFeat.push(1.0, blockArtDensity, 0.0, 0.0);
       auxFeats.push(nlFeat);
       charSpans.push([lineLen, lineLen]);
     }
@@ -1090,6 +1194,7 @@ export function encodeAllLines(
     });
     for (const p of linePkts) packets.push(p);
   }
+  if (auxDim >= 20) populateV6ContextFeats(packets, { dropAnsi });
   return packets;
 }
 
@@ -1419,29 +1524,114 @@ export function parseTableMeta(text) {
 
   // Case 1: Box-drawing or Markdown/ASCII pipe-delimited table
   const pipeLines = rawLines.filter((l) => !BORDER_RE.test(l));
+  const hasBorderLine = rawLines.some((l) => BORDER_RE.test(l));
   const looksPipeBox =
     pipeLines.length >= 2 &&
-    pipeLines.every((l) => /^\s*[│║|]/.test(l) || (l.match(/[│║|]/g) || []).length >= 2);
+    (pipeLines.every((l) => /^\s*[│║|]/.test(l) || (l.match(/[│║|]/g) || []).length >= 2) ||
+      (hasBorderLine && pipeLines.every((l) => /[│║|]/.test(l))));
 
   let parsedRows = null;
   let hasHeaderRule = false;
+  let headerRowCount = 0;
 
   if (looksPipeBox) {
+    // Detect outer borders at the table level (after removing common table indentation)
+    // so borderless-outer wrapped continuation rows ("          │      │ cont...") do not
+    // lose column 0's delimiter when trimmed.
+    const minIndent = Math.min(...rawLines.map((l) => l.length - l.trimStart().length));
+    const hasLeftBorder = pipeLines.every((l) => /^[│║|]/.test(l.slice(minIndent)));
+    const hasRightBorder = pipeLines.every((l) => /[│║|]\s*$/.test(l));
+
     const out = [];
+    const outRaw = [];
+    const rowAfterBorder = [];
     let seenData = 0;
+    let pendingBorder = false;
     for (const l of rawLines) {
       if (BORDER_RE.test(l)) {
-        if (seenData === 1) hasHeaderRule = true;
+        if (seenData >= 1 && seenData <= 3 && !hasHeaderRule) {
+          hasHeaderRule = true;
+          headerRowCount = seenData;
+        }
+        if (seenData > 0) pendingBorder = true;
         continue;
       }
-      const trimmed = l.trim().replace(/^[│║|]\s*/, "").replace(/\s*[│║|]$/, "");
-      const cells = trimmed.split(/\s*[│║|]\s*/).map((c) => c.trim());
+      let inner = l.slice(minIndent);
+      if (hasLeftBorder) inner = inner.replace(/^[│║|]/, "");
+      if (hasRightBorder) inner = inner.replace(/[│║|]\s*$/, "");
+      const rawCells = inner.split(/[│║|]/);
+      const cells = rawCells.map((c) => c.trim());
       out.push(cells);
+      outRaw.push(rawCells);
+      rowAfterBorder.push(pendingBorder);
+      pendingBorder = false;
       seenData++;
     }
     const cols = out[0] ? out[0].length : 0;
     if (cols >= 2 && out.length >= 2 && out.every((r) => r.length === cols)) {
-      parsedRows = out;
+      const joinCell = (prev, next) => {
+        if (!next) return prev;
+        if (!prev) return next;
+        if (prev.endsWith("-") && /^[a-z]/.test(next)) return prev + next;
+        return `${prev} ${next}`;
+      };
+
+      // Fold multi-line wrapped header rows above the header rule if present
+      const hdrCount = hasHeaderRule ? headerRowCount : 0;
+      const mergedHeader =
+        hdrCount > 1
+          ? out.slice(0, hdrCount).reduce((acc, r) => acc.map((v, c) => joinCell(v, r[c])))
+          : hdrCount === 1
+            ? [...out[0]]
+            : null;
+
+      // Fold wrapped-cell continuation data rows onto their preceding logical row
+      const dataStart = hdrCount;
+      const mergedData = [];
+      let prevRaw = null;
+      for (let i = dataStart; i < out.length; i++) {
+        const cells = out[i];
+        const rawCells = outRaw[i];
+        const hasAnyContent = cells.some((c) => c.length > 0);
+        if (!hasAnyContent) continue;
+
+        let shouldFold = false;
+        if (mergedData.length > 0 && !rowAfterBorder[i]) {
+          const prevRow = mergedData[mergedData.length - 1];
+          const isEmptyCol0 = cells[0].length === 0;
+          const hasEmptyMiddle =
+            cols >= 3 &&
+            cells.slice(1, cols - 1).every((c) => c.length === 0) &&
+            cells[cols - 1].length > 0;
+          const prevRaw0 = prevRaw ? prevRaw[0] || "" : "";
+          const prevCol0Flush =
+            prevRaw0.trim().length > 0 && prevRaw0.length - prevRaw0.trimEnd().length <= 1;
+          const col0LooksCont =
+            /^[/,&)+—–-]/.test(cells[0]) ||
+            (/^[a-z]/.test(cells[0]) && prevRow[0].length > 0 && !/[.!?]$/.test(prevRow[0]));
+
+          if (isEmptyCol0 || (hasEmptyMiddle && (prevCol0Flush || col0LooksCont))) {
+            shouldFold = true;
+          }
+        }
+
+        if (shouldFold) {
+          const target = mergedData[mergedData.length - 1];
+          for (let c = 0; c < cols; c++) {
+            target[c] = joinCell(target[c], cells[c]);
+          }
+          prevRaw = rawCells;
+        } else {
+          mergedData.push([...cells]);
+          prevRaw = rawCells;
+        }
+      }
+
+      if (mergedHeader && mergedData.length >= 1) {
+        parsedRows = [mergedHeader, ...mergedData];
+      } else if (!mergedHeader && mergedData.length >= 2) {
+        parsedRows = mergedData;
+      }
     }
   }
 
@@ -1589,7 +1779,19 @@ function mergeAdjacentStructuredBlocks(blocks, linePreds = null) {
       !b.timestamp &&
       !b.source;
 
-    if (canMergeTable || canMergeCode || canMergeError) {
+    const canMergeBanner =
+      isConsecutive &&
+      prev.role === "banner" &&
+      b.role === "banner" &&
+      !prev.supersededChars &&
+      !b.supersededChars &&
+      !b.timestamp &&
+      !b.source;
+
+    if (canMergeTable || canMergeCode || canMergeError || canMergeBanner) {
+      if (canMergeBanner) {
+        prev.preformatted = true;
+      }
       const offset = Array.from(prev.text).length + 1;
       prev.text = prev.text + "\n" + b.text;
       for (const sp of b.spans) {
@@ -1798,6 +2000,19 @@ function parseHudSummary(hudBlocks) {
   return { composerText, hints, statusLines, activeSteps };
 }
 
+const SHELL_PROMPT_LINE_RE =
+  /^\s*(?:\([^)]+\)\s+)?[A-Za-z0-9._-]+@[A-Za-z0-9._-]+(?::[^\s%$#>]+|\s+[^\s%$#>]+)?\s*[%$#]\s+\S/;
+const BLOCK_ART_CHAR_RE = /[▀▁▂▃▄▅▆▇█▉▊▋▌▍▎▏▐░▒▓▖▗▘▙▚▛▜▝▞▟]/g;
+const PROGRESS_BAR_GUARD_RE = /%\||it\/s\]|s\/it\]|\b\d{1,3}%\s*(?:\||\[|$)|\b\d+\/\d+\s*\[/;
+const CLI_LIFECYCLE_LINE_RE =
+  /^\s*(?:Resume with -c\b|Auto is now the default agent mode\b|Press Shift\+Tab\b|esc to dismiss\b|agy --conversation=)/i;
+
+function isBlockArtLine(plain) {
+  if (!plain || PROGRESS_BAR_GUARD_RE.test(plain)) return false;
+  const matches = plain.match(BLOCK_ART_CHAR_RE);
+  return Boolean(matches && matches.length >= 2);
+}
+
 function enrichStructuredSubtypes(blocks, effectiveIrVersion) {
   // Pass 1: identify unambiguous checklist items, labeled dividers, action summaries, and tool calls.
   const isStrongChecklist = new Uint8Array(blocks.length);
@@ -1806,7 +2021,18 @@ function enrichStructuredSubtypes(blocks, effectiveIrVersion) {
 
   for (let i = 0; i < blocks.length; i++) {
     const b = blocks[i];
-    if (b.role === "code_diff" || b.role === "table" || b.role === "chrome" || b.role === "blank" || b.role === "hud" || b.role === "user_turn") {
+    if (b.role === "user_turn") {
+      b.promptKind = "agent";
+      continue;
+    }
+    if (b.role === "prompt") {
+      b.promptKind = SHELL_PROMPT_LINE_RE.test(b.text) ? "shell" : "agent";
+    }
+    if (b.role === "banner") {
+      b.preformatted = true;
+      continue;
+    }
+    if (b.role === "code_diff" || b.role === "table" || b.role === "blank" || b.role === "hud") {
       continue;
     }
     const divMeta = parseDividerMeta(b.text);
@@ -1817,6 +2043,9 @@ function enrichStructuredSubtypes(blocks, effectiveIrVersion) {
         b.role = "divider";
         b.collapse = false;
       }
+      continue;
+    }
+    if (b.role === "chrome") {
       continue;
     }
     const isThoughtHeader = /^\s*[○◦◌]\s+(?:Thought|Thinking|Reasoning)\b/i.test(b.text);
@@ -1936,23 +2165,31 @@ export function decodeLinePredictionsV2(
   let detectedRoles = ROLES.length;
   for (let i = 0; i < linePreds.length; i++) {
     const lp = linePreds[i];
-    if (lp.roleId >= ROLES.length) {
-      detectedRoles = ROLES_V5.length;
+    if (lp.roleId >= ROLES_V5.length) {
+      detectedRoles = ROLES_V6.length;
       break;
+    }
+    if (lp.roleId >= ROLES.length) {
+      detectedRoles = Math.max(detectedRoles, ROLES_V5.length);
     }
     if (lp.charRoleVecs) {
       for (let c = 0; c < lp.charRoleVecs.length; c++) {
-        if (lp.charRoleVecs[c] && lp.charRoleVecs[c].length > ROLES.length) {
-          detectedRoles = lp.charRoleVecs[c].length;
+        if (lp.charRoleVecs[c] && lp.charRoleVecs[c].length >= ROLES_V6.length) {
+          detectedRoles = ROLES_V6.length;
           break;
         }
+        if (lp.charRoleVecs[c] && lp.charRoleVecs[c].length > ROLES.length) {
+          detectedRoles = Math.max(detectedRoles, ROLES_V5.length);
+        }
       }
-      if (detectedRoles > ROLES.length) break;
+      if (detectedRoles >= ROLES_V6.length) break;
     }
   }
   const numRoles = detectedRoles;
-  const roleNames = numRoles > ROLES.length ? ROLES_V5 : ROLES;
-  const effectiveIrVersion = irVersion === "auto" ? (numRoles >= ROLES_V5.length ? 5 : 4) : irVersion;
+  const roleNames =
+    numRoles >= ROLES_V6.length ? ROLES_V6 : numRoles > ROLES.length ? ROLES_V5 : ROLES;
+  const effectiveIrVersion =
+    irVersion === "auto" ? (numRoles >= ROLES_V6.length ? 6 : numRoles >= ROLES_V5.length ? 5 : 4) : irVersion;
 
   const logicalStreams = [];
   let curStream = null;
@@ -2207,19 +2444,145 @@ export function decodeLinePredictionsV2(
     }
   }
 
-  // 4. Bottom-zone live HUD guard (v5 Agent-Native IR): empty composer `>`, keybinding hints
+  // 3b. Contiguous Unicode block-art / ASCII splash banner preservation:
+  // Preserve leading & internal whitespace verbatim and never let splash metadata (e.g. model name)
+  // fragment into `thought` or trimmed `prose`.
+  const bannerTargetRole = effectiveIrVersion >= 5 ? "banner" : "code_diff";
+  for (let i = 0; i < nLines; i++) {
+    if (forcedRole[i] || inFence[i] || inDiff[i] || isTableLine(i)) continue;
+    if (!isBlockArtLine(linePreds[i].plain)) continue;
+    let end = i;
+    while (
+      end + 1 < nLines &&
+      !forcedRole[end + 1] &&
+      !inFence[end + 1] &&
+      !inDiff[end + 1] &&
+      !isTableLine(end + 1) &&
+      isBlockArtLine(linePreds[end + 1].plain)
+    ) {
+      end++;
+    }
+    if (end > i) {
+      for (let k = i; k <= end; k++) {
+        forcedRole[k] = bannerTargetRole;
+        forceBreakBefore[k] = 1;
+        forceBreakAfter[k] = 1;
+      }
+      i = end;
+    }
+  }
+
+  // 3c. Deterministic 2D table-run guard:
+  // Anchor on unambiguous multi-column table separators (`─┼─`, `─┬─`, `═╬═`, `+---+---+`, or
+  // Markdown `| --- | --- |`) flanked by column-aligned pipe/box rows (`│`/`║`/`|`) and promote
+  // the entire contiguous table run to `role = "table"` (preventing borderless-outer wrapped
+  // tables from shattering into `prose`/`chrome`/`error`/`code_diff`). Rich boxed tracebacks
+  // (`╭──╮ / │ 236 │ ... │ / ╰──╯`) have zero internal column junctions (`┼`/`┬`/`┴`), so they
+  // are never mispromoted.
+  const UNICODE_TABLE_JUNCTION_RE = /[┼┬┴╬╦╩]/;
+  const ASCII_GRID_SEP_RE = /^\s*\+(?:[-=]{2,}\+){2,}\s*$/;
+  const getPipeCols = (s) => {
+    const cols = [];
+    const cps = Array.from(s);
+    for (let c = 0; c < cps.length; c++) {
+      if (cps[c] === "│" || cps[c] === "║" || cps[c] === "|") cols.push(c);
+    }
+    return cols;
+  };
+  const getTableSepSpec = (s) => {
+    if (TABLE_BORDER_LINE_RE.test(s) && UNICODE_TABLE_JUNCTION_RE.test(s) && /[─═━-]/.test(s)) {
+      const jCols = [];
+      const cps = Array.from(s);
+      for (let c = 0; c < cps.length; c++) {
+        if (/[┼┬┴╬╦╩├┤┌┐└┘╠╣╔╗╚╝]/.test(cps[c])) jCols.push(c);
+      }
+      return { kind: "unicode", jCols, minPipes: Math.max(1, jCols.length - 1) };
+    }
+    if (ASCII_GRID_SEP_RE.test(s)) {
+      const jCols = [];
+      const cps = Array.from(s);
+      for (let c = 0; c < cps.length; c++) {
+        if (cps[c] === "+") jCols.push(c);
+      }
+      return { kind: "ascii_grid", jCols, minPipes: Math.max(2, jCols.length - 1) };
+    }
+    if (MD_TABLE_SEP_RE.test(s)) {
+      const pipes = (s.match(/\|/g) || []).length;
+      return { kind: "md", jCols: [], minPipes: Math.max(1, pipes - 1) };
+    }
+    return null;
+  };
+  const matchesTableRunLine = (idx, spec) => {
+    if (idx < 0 || idx >= nLines) return false;
+    if (forcedRole[idx] || inFence[idx] || inDiff[idx]) return false;
+    const s = linePreds[idx].plain;
+    if (s.trim().length === 0) return false;
+    if (TABLE_BORDER_LINE_RE.test(s) && (UNICODE_TABLE_JUNCTION_RE.test(s) || /[┌┐└┘├┤╔╗╚╝╠╣+]/.test(s))) {
+      return true;
+    }
+    if (MD_TABLE_SEP_RE.test(s)) return true;
+    const pCols = getPipeCols(s);
+    if (pCols.length === 0) return false;
+    if (spec.kind === "md") {
+      return pCols.length >= spec.minPipes;
+    }
+    // Check either column-aligned pipes within +-2 cols (handles wide/CJK glyphs) or exact pipe count
+    let alignedHits = 0;
+    for (const jc of spec.jCols) {
+      if (pCols.some((pc) => Math.abs(pc - jc) <= 2)) alignedHits++;
+    }
+    const minAligned = spec.jCols.length >= 2 ? Math.min(2, spec.jCols.length) : 1;
+    return alignedHits >= minAligned || pCols.length === spec.jCols.length;
+  };
+
+  for (let i = 0; i < nLines; i++) {
+    if (forcedRole[i] || inFence[i] || inDiff[i]) continue;
+    const spec = getTableSepSpec(linePreds[i].plain);
+    if (!spec) continue;
+    let start = i;
+    while (start > 0 && matchesTableRunLine(start - 1, spec)) start--;
+    let end = i;
+    while (end + 1 < nLines && matchesTableRunLine(end + 1, spec)) end++;
+    let dataRowCount = 0;
+    for (let k = start; k <= end; k++) {
+      const s = linePreds[k].plain;
+      if (!TABLE_BORDER_LINE_RE.test(s) && !MD_TABLE_SEP_RE.test(s)) dataRowCount++;
+    }
+    if (dataRowCount >= 2 && end > start) {
+      for (let k = start; k <= end; k++) {
+        forcedRole[k] = "table";
+      }
+      forceBreakBefore[start] = 1;
+      forceBreakAfter[end] = 1;
+      i = end;
+    }
+  }
+
+  // 4. Bottom-zone live HUD guard (v5+ Agent-Native IR): empty composer `>`, keybinding hints
   // (`esc to cancel`, `shift+tab`), and live status footers (`auto · Gemini ...`) stay cleanly in `hud`.
+  // Outside the bottom HUD zone, a bare empty `>` stays ignored `chrome` and never bleeds into
+  // subsequent CLI lifecycle/exit messages (`Resume with -c ...`).
   if (effectiveIrVersion >= 5) {
     for (let i = 0; i < nLines; i++) {
       if (forcedRole[i] || inFence[i] || inDiff[i] || isTableLine(i)) continue;
-      if (!isInBottomHudZone(i)) continue;
       const p = linePreds[i].plain;
-      const bgInfo = getLineBgInfo(linePreds[i]);
       if (BARE_EMPTY_PROMPT_RE.test(p)) {
-        forcedRole[i] = "hud";
+        forcedRole[i] = isInBottomHudZone(i) ? "hud" : "chrome";
         forceBreakBefore[i] = 1;
         forceBreakAfter[i] = 1;
-      } else if (
+        continue;
+      }
+      if (CLI_LIFECYCLE_LINE_RE.test(p)) {
+        forceBreakBefore[i] = 1;
+        forceBreakAfter[i] = 1;
+        if (linePreds[i].role === "user_turn" || linePreds[i].role === "prompt") {
+          forcedRole[i] = "prose";
+        }
+        continue;
+      }
+      if (!isInBottomHudZone(i)) continue;
+      const bgInfo = getLineBgInfo(linePreds[i]);
+      if (
         (HUD_HINT_LINE_RE.test(p) || HUD_STATUS_FOOTER_RE.test(p)) &&
         !(bgInfo.hasBg && bgInfo.bgKind === "neutral" && COMPOSER_PROMPT_RE.test(p))
       ) {
@@ -2235,16 +2598,94 @@ export function decodeLinePredictionsV2(
     }
   }
 
-  // 5. Tinted historical user-turn invariant: modern agent CLIs (agy, Claude Code, Codex) render
-  // mid-scrollback user prompts (`> ...`, ` > f`, `❯ ...`) as neutral/slate ANSI background-tinted bars,
-  // whereas Markdown blockquotes (`> note`) have no background fill and git diffs have chromatic red/green bg.
+  // 4b. Shell prompt isolation: distinguish shell commands (`user@host dir % agy`) from conversational
+  // `user_turn` and prevent next-line process output (`[TUN]`, banners) from merging into the prompt.
+  for (let i = 0; i < nLines; i++) {
+    if (forcedRole[i] || inFence[i] || inDiff[i] || isTableLine(i)) continue;
+    const p = linePreds[i].plain;
+    if (!SHELL_PROMPT_LINE_RE.test(p)) continue;
+    forcedRole[i] = "prompt";
+    forceBreakBefore[i] = 1;
+    forceBreakAfter[i] = 1;
+    if (i + 1 < nLines && !forcedRole[i + 1] && !inFence[i + 1] && !inDiff[i + 1]) {
+      const nextTrim = linePreds[i + 1].plain.trim();
+      if (
+        /^\[[A-Z0-9_.-]{2,20}\]$/.test(nextTrim) &&
+        (linePreds[i + 1].role === "prompt" || linePreds[i + 1].role === "user_turn")
+      ) {
+        forcedRole[i + 1] = "log_entry";
+        forceBreakBefore[i + 1] = 1;
+        forceBreakAfter[i + 1] = 1;
+      }
+    }
+  }
+
+  // 5. Historical user-turn invariant: modern agent CLIs (agy, Claude Code, Codex) render
+  // mid-scrollback user prompts (`> ...`, ` > f`, `❯ ...`) as neutral/slate ANSI background-tinted bars
+  // (sometimes only on line 1, with lines 2+ as 2-space-indented prose without bg fill), whereas
+  // Markdown blockquotes (`> note`) have no background fill and git diffs have chromatic red/green bg.
   const TINTED_PROMPT_START_RE = /^\s{0,2}[>❯›](?:\s|$)/;
   const userTurnRole = effectiveIrVersion >= 5 ? "user_turn" : "prompt";
+  const forcedUserTurnCont = new Uint8Array(nLines);
+  const isUserTurnHardStop = (plain) => {
+    const t = plain.trim();
+    if (!t) return true;
+    return (
+      TINTED_PROMPT_START_RE.test(plain) ||
+      SHELL_PROMPT_LINE_RE.test(plain) ||
+      isBlockArtLine(plain) ||
+      CLI_LIFECYCLE_LINE_RE.test(plain) ||
+      THOUGHT_LINE_START_RE.test(plain) ||
+      CHECKLIST_LINE_START_RE.test(plain) ||
+      TREE_LINE_START_RE.test(plain) ||
+      LIST_ITEM_START_RE.test(plain) ||
+      MD_HEADING_START_RE.test(plain) ||
+      HUD_HINT_LINE_RE.test(plain) ||
+      STEP_COUNTER_LINE_RE.test(plain) ||
+      Boolean(parseDividerMeta(t)) ||
+      (TOOL_VERB_HEAD_RE.test(t) && /^[●•⏺◆◇⚡▶]/.test(t))
+    );
+  };
+  let sessionHasNeutralBgPrompt = false;
+  for (let i = 0; i < nLines; i++) {
+    if (inFence[i] || inDiff[i] || isTableLine(i)) continue;
+    const lp = linePreds[i];
+    const bgInfo = getLineBgInfo(lp);
+    if (TINTED_PROMPT_START_RE.test(lp.plain) && bgInfo.hasBg && bgInfo.bgKind === "neutral") {
+      sessionHasNeutralBgPrompt = true;
+      break;
+    }
+  }
   for (let i = 0; i < nLines; i++) {
     if (forcedRole[i] || inFence[i] || inDiff[i] || isTableLine(i)) continue;
     const lp = linePreds[i];
     const bgInfo = getLineBgInfo(lp);
-    if (!TINTED_PROMPT_START_RE.test(lp.plain) || !bgInfo.hasBg || bgInfo.bgKind !== "neutral") continue;
+    const hasNeutralBgStart = TINTED_PROMPT_START_RE.test(lp.plain) && bgInfo.hasBg && bgInfo.bgKind === "neutral";
+    const hasNeuralUserTurnStart =
+      effectiveIrVersion >= 5 &&
+      !sessionHasNeutralBgPrompt &&
+      !bgInfo.hasBg &&
+      TINTED_PROMPT_START_RE.test(lp.plain) &&
+      !BARE_EMPTY_PROMPT_RE.test(lp.plain) &&
+      lp.role === "user_turn";
+    if (!hasNeutralBgStart && !hasNeuralUserTurnStart) {
+      if (effectiveIrVersion >= 5 && lp.role === "user_turn" && !bgInfo.hasBg) {
+        if (sessionHasNeutralBgPrompt && TINTED_PROMPT_START_RE.test(lp.plain)) {
+          // Untinted `> ...` inside a session with tinted agent prompts is a Markdown blockquote, never user_turn.
+          forcedRole[i] = "prose";
+        } else if (
+          !TINTED_PROMPT_START_RE.test(lp.plain) &&
+          (CHECKLIST_LINE_START_RE.test(lp.plain) ||
+            TREE_LINE_START_RE.test(lp.plain) ||
+            LIST_ITEM_START_RE.test(lp.plain) ||
+            isUserTurnHardStop(lp.plain))
+        ) {
+          // Untinted checklist/bullet/structural lines immediately following a user_turn are agent output, never user_turn.
+          forcedRole[i] = "prose";
+        }
+      }
+      continue;
+    }
     if (effectiveIrVersion >= 5 && isInBottomHudZone(i) && BARE_EMPTY_PROMPT_RE.test(lp.plain)) {
       forcedRole[i] = "hud";
       forceBreakBefore[i] = 1;
@@ -2258,9 +2699,14 @@ export function decodeLinePredictionsV2(
       if (forcedRole[k] || inFence[k] || inDiff[k] || isTableLine(k)) break;
       const kp = linePreds[k];
       const kBg = getLineBgInfo(kp);
-      if (kp.plain.trim().length === 0 || !kBg.hasBg || kBg.bgKind !== "neutral") break;
-      if (TINTED_PROMPT_START_RE.test(kp.plain)) break;
+      if (kp.plain.trim().length === 0) break;
+      if (kBg.bgKind === "chromatic") break;
+      if (isUserTurnHardStop(kp.plain)) break;
+      const continuesBg = kBg.hasBg && kBg.bgKind === "neutral";
+      const continuesIndentedProse = !kBg.hasBg && /^ {2,4}\S/.test(kp.plain);
+      if (!continuesBg && !continuesIndentedProse) break;
       forcedRole[k] = userTurnRole;
+      forcedUserTurnCont[k] = 1;
       lastK = k;
     }
     forceBreakAfter[lastK] = 1;
@@ -2358,6 +2804,11 @@ export function decodeLinePredictionsV2(
       }
     }
 
+    // Contiguous multi-line user_turn continuation (including when ANSI bg drops after line 1)
+    if (prevLp && forcedUserTurnCont[i] === 1 && forceBreakBefore[i] !== 1) {
+      prevJoin = "JOIN_SPACE";
+    }
+
     // Never unwrap/join across table borders, forced boundaries, checklist/tree/HUD/divider anchors,
     // sibling list starts, or short non-wrapping lines when paneWidth is known.
     if (prevLp && (prevJoin === "JOIN_SPACE" || prevJoin === "JOIN_EMPTY")) {
@@ -2365,13 +2816,18 @@ export function decodeLinePredictionsV2(
         TABLE_BORDER_LINE_RE.test(lp.plain) ||
         TABLE_BORDER_LINE_RE.test(prevLp.plain) ||
         TABLE_BOX_ROW_RE.test(prevLp.plain) ||
-        (prevLp.role === "table" && lp.role === "table" && TABLE_BOX_ROW_RE.test(lp.plain));
+        prevLp.role === "table" ||
+        lp.role === "table" ||
+        forcedRole[i] === "table" ||
+        forcedRole[i - 1] === "table";
       const hitForcedBoundary =
         forceBreakBefore[i] === 1 ||
         forceBreakAfter[i - 1] === 1 ||
         forcedRole[i] !== forcedRole[i - 1];
       const hitRoleBoundary =
-        (prevLp.role === "hud" || lp.role === "hud") && forcedRole[i] !== "hud";
+        (prevLp.role === "hud" || lp.role === "hud") &&
+        forcedRole[i] !== "hud" &&
+        forcedUserTurnCont[i] !== 1;
       const hitSiblingListOrWidget =
         !inFence[i] &&
         !inFence[i - 1] &&
@@ -2409,6 +2865,7 @@ export function decodeLinePredictionsV2(
       let hitWidthGate = false;
       if (
         (prevJoin === "JOIN_SPACE" || (prevJoin === "JOIN_EMPTY" && !trimMidTokenIndent)) &&
+        forcedUserTurnCont[i] !== 1 &&
         widthGateFloor > 0 &&
         !inFence[i] &&
         !inDiff[i] &&
@@ -2531,6 +2988,7 @@ export function decodeLinePredictionsV2(
           : lineForced === "prompt" ||
               lineForced === "user_turn" ||
               lineForced === "hud" ||
+              lineForced === "banner" ||
               lineForced === "code_diff"
             ? ACT_KEEP
             : lp.charAct[c];
@@ -2667,11 +3125,31 @@ export function decodeLinePredictionsV2(
       const segBgKinds = keptIdx.map((c) => st.bgKinds[c] || 0);
       const segDimGray = keptIdx.map((c) => st.dimGrayFlags[c] || 0);
       const segRaw = segChars.join("");
+      const segLinesPre = segLineSet.size > 0 ? Array.from(segLineSet).sort((a, b) => a - b) : [...st.sourceLines];
+      // Mid-transcript HUD gate: never allow `hud` outside the bottom HUD zone unless explicitly
+      // enclosed in paired composer rails.
+      if (
+        effectiveIrVersion >= 5 &&
+        role === "hud" &&
+        !st.forcedRole &&
+        segLinesPre.length > 0 &&
+        segLinesPre.every((li) => !isInBottomHudZone(li))
+      ) {
+        if (BARE_EMPTY_PROMPT_RE.test(segRaw)) {
+          role = "chrome";
+        } else if (COMPOSER_PROMPT_RE.test(segRaw)) {
+          role = "user_turn";
+        } else {
+          role = "prose";
+        }
+      }
       if (effectiveIrVersion < 5) {
         if (role === "user_turn") {
           role = "prompt";
         } else if (role === "hud") {
           role = COMPOSER_PROMPT_RE.test(segRaw) ? "prompt" : "chrome";
+        } else if (role === "banner") {
+          role = "code_diff";
         }
       }
 
@@ -2757,14 +3235,15 @@ export function decodeLinePredictionsV2(
         collapse = true;
       }
 
-      const trimmed = role === "code_diff" ? cleanText.trimEnd() : cleanText.trim();
+      const preserveLeadingSpaces = role === "code_diff" || role === "banner" || role === "table";
+      const trimmed = preserveLeadingSpaces ? cleanText.trimEnd() : cleanText.trim();
       if (role === "chrome" && !hasAlnum && !preserveTableGrid) continue;
       if (!trimmed.trim() && (role === "chrome" || role === "blank")) continue;
 
       const rawLeadSpaces = Array.from(
         cleanText.slice(0, cleanText.length - cleanText.trimStart().length)
       ).length;
-      const leadTrim = role === "code_diff" ? 0 : rawLeadSpaces;
+      const leadTrim = preserveLeadingSpaces ? 0 : rawLeadSpaces;
       const segLeadSpaces = Array.from(
         segRaw.slice(0, segRaw.length - segRaw.trimStart().length)
       ).length;
@@ -3147,7 +3626,7 @@ export class TermPrismEngineV2 {
       numRoles = roleLastDim;
     }
     this.numRoles = numRoles;
-    this.irVersion = numRoles >= ROLES_V5.length ? 5 : 4;
+    this.irVersion = numRoles >= ROLES_V6.length ? 6 : numRoles >= ROLES_V5.length ? 5 : 4;
   }
 
   async _inferWindow(packets, startPkt, endPkt) {
@@ -3226,6 +3705,7 @@ export class TermPrismEngineV2 {
         });
         for (const p of lp) packets.push(p);
       }
+      if (this.auxDim >= 20) populateV6ContextFeats(packets, { dropAnsi });
     } else {
       const allLines = rawText.replace(/\r\n/g, "\n").split("\n");
       packets = encodeAllLines(this.tokenizer, allLines, {
@@ -3309,6 +3789,14 @@ function hashPacket(p) {
         (((Math.round((f[14] || 0) * 2) + 2) & 7) << 10) |
         (((Math.round(f[15] || 0) + 1) & 3) << 13);
       h ^= (Math.round(f[0] * 100) << 16) ^ (Math.round(f[2] * 1000) << 15) ^ styleBits;
+      if (f.length >= 20) {
+        const v6Bits =
+          (Math.round((f[16] || 0) * 16) & 31) |
+          ((Math.round((f[17] || 0) * 16) & 31) << 5) |
+          (((Math.round(f[18] || 0) + 1) & 3) << 10) |
+          ((Math.round(f[19] || 0) & 1) << 12);
+        h ^= v6Bits << 3;
+      }
       h = Math.imul(h, 16777619) >>> 0;
     }
   }
@@ -3465,6 +3953,9 @@ export class TermPrismStream {
       const lp = this._linePackets[li];
       if (!lp) continue;
       for (let k = 0; k < lp.length; k++) packets.push(lp[k]);
+    }
+    if (this.engine.auxDim >= 20) {
+      populateV6ContextFeats(packets, { dropAnsi: this.options.dropAnsi });
     }
 
     const { windows, totalTokens } = buildPacketWindows(packets, {

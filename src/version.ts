@@ -1,1 +1,1 @@
-export const BRIDGE_VERSION = 'v40';
+export const BRIDGE_VERSION = 'v46';

@@ -70,7 +70,8 @@ function parseTermPrismModel(raw: string | undefined): TermPrismModelId {
   if (normalized === 'v3-small' || normalized === 'small') return 'v3-small';
   if (normalized === 'v3-tiny' || normalized === 'v3') return 'v3-tiny';
   if (normalized === 'v4-tiny' || normalized === 'v4') return 'v4-tiny';
-  return 'v5-tiny';
+  if (normalized === 'v5-tiny' || normalized === 'v5' || normalized === 'v5-tiny-agent-ir') return 'v5-tiny';
+  return 'v6-tiny';
 }
 
 export function isLoopbackHost(host: string): boolean {

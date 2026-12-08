@@ -290,9 +290,10 @@ export interface TermPrismTable {
   alignments: Array<'left' | 'right'>;
 }
 
-export type TermPrismModelId = 'v5-tiny' | 'v4-tiny' | 'v3-tiny' | 'v3-small';
+export type TermPrismModelId = 'v6-tiny' | 'v5-tiny' | 'v4-tiny' | 'v3-tiny' | 'v3-small';
 
 export type TermPrismBgKind = 'none' | 'neutral' | 'chromatic';
+export type TermPrismPromptKind = 'agent' | 'shell';
 
 export interface TermPrismAnsiStyle {
   start: number;
@@ -342,6 +343,8 @@ export interface TermPrismBlock {
   baseRole?: string;
   text: string;
   indent?: number;
+  promptKind?: TermPrismPromptKind;
+  preformatted?: boolean;
   hasBg?: boolean;
   bgKind?: TermPrismBgKind;
   isDim?: boolean;
