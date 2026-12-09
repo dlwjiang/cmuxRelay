@@ -1,6 +1,6 @@
 const $ = (id) => document.getElementById(id);
 
-const UI_VERSION = 'v46';
+const UI_VERSION = 'v48';
 const VALID_THEMES = ['light', 'dark'];
 const VALID_RENDER_MODES = ['classic', 'prism'];
 const THEME_COLORS = {

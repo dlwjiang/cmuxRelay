@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
+import vm from 'node:vm';
 import { loadConfig, validateStartupConfig } from '../src/config.ts';
 import { MockCmuxClient } from '../src/mock-cmux.ts';
 import { createBridgeServer, type BridgeServer } from '../src/server.ts';
@@ -1072,4 +1073,368 @@ test('SSE same-tab zombie eviction respects ownership, exposes heartbeatMs, and 
   sse3.req.emit('close');
   sse3.resStream.end();
   await bridge.stop();
+});
+
+test('service worker serves cached CSS/JS for versioned ?v= URLs when offline, 502, or proxy returns wrong Content-Type', async () => {
+  const swSource = await fs.readFile(path.resolve('public/sw.js'), 'utf8');
+
+  function createSwHarness(
+    fetchImpl: (url: string, init?: RequestInit) => Promise<Response>
+  ) {
+    const listeners = new Map<string, Array<(ev: unknown) => void>>();
+    const cacheStorage = new Map<string, Map<string, Response>>();
+    let skippedWaiting = false;
+
+    const getCache = (name: string) => {
+      let bucket = cacheStorage.get(name);
+      if (!bucket) {
+        bucket = new Map();
+        cacheStorage.set(name, bucket);
+      }
+      return {
+        async put(key: string | Request, res: Response) {
+          const k = typeof key === 'string' ? key : key.url;
+          bucket!.set(k, res.clone());
+        },
+        async match(key: string | Request) {
+          const k = typeof key === 'string' ? key : key.url;
+          const found = bucket!.get(k);
+          return found ? found.clone() : undefined;
+        },
+      };
+    };
+
+    const selfObj: Record<string, unknown> = {
+      location: { origin: 'https://mac.example.ts.net' },
+      addEventListener(type: string, fn: (ev: unknown) => void) {
+        const arr = listeners.get(type) ?? [];
+        arr.push(fn);
+        listeners.set(type, arr);
+      },
+      skipWaiting() {
+        skippedWaiting = true;
+        return Promise.resolve();
+      },
+      clients: {
+        claim: () => Promise.resolve(),
+        matchAll: () => Promise.resolve([]),
+        openWindow: () => Promise.resolve(null),
+      },
+      registration: {
+        showNotification: () => Promise.resolve(),
+      },
+    };
+
+    const sandbox = {
+      self: selfObj,
+      caches: {
+        open: async (name: string) => getCache(name),
+        keys: async () => Array.from(cacheStorage.keys()),
+        delete: async (name: string) => cacheStorage.delete(name),
+      },
+      fetch: fetchImpl,
+      Request,
+      Response,
+      Headers,
+      URL,
+      URLSearchParams,
+      AbortController,
+      setTimeout,
+      clearTimeout,
+      Date,
+      Promise,
+      Set,
+      Map,
+      Error,
+    };
+
+    vm.runInNewContext(swSource, sandbox, { filename: 'public/sw.js' });
+
+    return {
+      cacheStorage,
+      wasSkipWaitingCalled: () => skippedWaiting,
+      async triggerInstall() {
+        const waits: Promise<unknown>[] = [];
+        for (const fn of listeners.get('install') ?? []) {
+          fn({ waitUntil: (p: Promise<unknown>) => waits.push(p) });
+        }
+        await Promise.all(waits);
+      },
+      async triggerFetch(urlPath: string, method = 'GET') {
+        let responded = false;
+        let responsePromise: Promise<Response> | null = null;
+        const waits: Promise<unknown>[] = [];
+        const fullUrl = new URL(urlPath, 'https://mac.example.ts.net').href;
+        for (const fn of listeners.get('fetch') ?? []) {
+          fn({
+            request: { url: fullUrl, method },
+            respondWith(p: Promise<Response>) {
+              responded = true;
+              responsePromise = Promise.resolve(p);
+            },
+            waitUntil(p: Promise<unknown>) {
+              waits.push(p);
+            },
+          });
+        }
+        const res = responsePromise ? await responsePromise : null;
+        await Promise.all(waits);
+        return { responded, response: res };
+      },
+    };
+  }
+
+  // 1. Atomic core install: if styles.css fails during install, install MUST reject
+  //    so a partial unstyled cache cannot replace a working SW.
+  const brokenInstall = createSwHarness(async (url) => {
+    const p = new URL(url).pathname;
+    if (p === '/') return new Response('<html>v47</html>', { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
+    if (p === '/styles.css') return new Response('Bad Gateway', { status: 502, headers: { 'content-type': 'text/plain' } });
+    if (p === '/app.js') return new Response('console.log("ok")', { status: 200, headers: { 'content-type': 'application/javascript; charset=utf-8' } });
+    return new Response('', { status: 404 });
+  });
+  await assert.rejects(() => brokenInstall.triggerInstall(), /Invalid core shell response/);
+  assert.equal(brokenInstall.wasSkipWaitingCalled(), false);
+
+  // 2. Healthy install caches core shell, then serves versioned ?v= CSS/JS when offline/502/captive-portal.
+  let mode: 'online' | 'offline' | '502' | 'captive' = 'online';
+  let networkFetchCount = 0;
+
+  const sw = createSwHarness(async (url) => {
+    networkFetchCount += 1;
+    const p = new URL(url).pathname;
+    if (mode === 'offline') {
+      throw new TypeError('Failed to fetch');
+    }
+    if (mode === '502') {
+      return new Response('<html>502 Bad Gateway</html>', {
+        status: 502,
+        headers: { 'content-type': 'text/html' },
+      });
+    }
+    if (mode === 'captive') {
+      // Captive portal / proxy returning 200 OK HTML for every URL
+      return new Response('<html>Sign in to Wi-Fi</html>', {
+        status: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      });
+    }
+    if (p === '/' || p === '/index.html') {
+      return new Response(`<html><link href="/styles.css?v=${BRIDGE_VERSION}"></html>`, {
+        status: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      });
+    }
+    if (p === '/styles.css') {
+      return new Response('.hidden { display: none !important; }', {
+        status: 200,
+        headers: { 'content-type': 'text/css; charset=utf-8' },
+      });
+    }
+    if (p === '/app.js') {
+      return new Response(`const UI_VERSION = '${BRIDGE_VERSION}';`, {
+        status: 200,
+        headers: { 'content-type': 'application/javascript; charset=utf-8' },
+      });
+    }
+    if (p === '/manifest.webmanifest') {
+      return new Response('{"name":"Relay"}', {
+        status: 200,
+        headers: { 'content-type': 'application/manifest+json' },
+      });
+    }
+    if (p === '/icon.svg') {
+      return new Response('<svg/>', { status: 200, headers: { 'content-type': 'image/svg+xml' } });
+    }
+    if (p.endsWith('.png')) {
+      return new Response('png', { status: 200, headers: { 'content-type': 'image/png' } });
+    }
+    return new Response('not found', { status: 404 });
+  });
+
+  await sw.triggerInstall();
+  assert.equal(sw.wasSkipWaitingCalled(), true);
+
+  // /api/* and /sw.js must NOT be intercepted
+  assert.equal((await sw.triggerFetch('/api/health')).responded, false);
+  assert.equal((await sw.triggerFetch('/sw.js')).responded, false);
+
+  // Offline / connecting: / falls back to cache, and versioned /styles.css?v=... & /app.js?v=...
+  // MUST be intercepted and served immediately from cache without another network failure.
+  mode = 'offline';
+  const beforeOfflineFetches = networkFetchCount;
+  const offlineRoot = await sw.triggerFetch('/');
+  assert.equal(offlineRoot.responded, true);
+  assert.equal(offlineRoot.response?.status, 200);
+  assert.match(await offlineRoot.response!.text(), /styles\.css/);
+
+  const fetchesAfterRoot = networkFetchCount;
+  assert.equal(fetchesAfterRoot, beforeOfflineFetches + 1);
+
+  const offlineCss = await sw.triggerFetch(`/styles.css?v=${BRIDGE_VERSION}`);
+  assert.equal(offlineCss.responded, true);
+  assert.equal(offlineCss.response?.status, 200);
+  assert.match(await offlineCss.response!.text(), /\.hidden/);
+
+  const offlineJs = await sw.triggerFetch(`/app.js?v=${BRIDGE_VERSION}`);
+  assert.equal(offlineJs.responded, true);
+  assert.equal(offlineJs.response?.status, 200);
+  assert.match(await offlineJs.response!.text(), new RegExp(BRIDGE_VERSION));
+
+  // Subresources fast-pathed from cache right after nav fallback (0 extra network calls)
+  assert.equal(networkFetchCount, fetchesAfterRoot);
+
+  // Deep-link navigation (push notification / cache-bust) also falls back cleanly to cached HTML
+  const deepLink = await sw.triggerFetch('/?workspace=ws:1&surface=surf:1');
+  assert.equal(deepLink.responded, true);
+  assert.equal(deepLink.response?.status, 200);
+  assert.match(await deepLink.response!.text(), /styles\.css/);
+
+  // 502 Bad Gateway (e.g., Tailscale Serve up while Relay bridge is restarting) -> cached HTML + CSS + JS
+  mode = '502';
+  const gwRoot = await sw.triggerFetch('/');
+  assert.equal(gwRoot.response?.status, 200);
+  const gwCss = await sw.triggerFetch(`/styles.css?v=${BRIDGE_VERSION}`);
+  assert.equal(gwCss.response?.status, 200);
+  assert.match(await gwCss.response!.text(), /\.hidden/);
+
+  // Online navigation clears fallback fast-path; then captive portal 200 HTML for CSS must be rejected
+  mode = 'online';
+  const onlineRoot = await sw.triggerFetch('/');
+  assert.equal(onlineRoot.response?.status, 200);
+
+  mode = 'captive';
+  const captiveCss = await sw.triggerFetch(`/styles.css?v=${BRIDGE_VERSION}`);
+  assert.equal(captiveCss.response?.status, 200);
+  assert.equal(captiveCss.response?.headers.get('content-type'), 'text/css; charset=utf-8');
+  assert.match(await captiveCss.response!.text(), /\.hidden/);
+
+  // Slow DERP link (>3s): returns cached shell at soft timeout WITHOUT aborting the
+  // in-flight fetch, so the slow network response still finishes and refreshes the cache.
+  const slowSwSource = swSource
+    .replace('const SOFT_FALLBACK_TIMEOUT_MS = 3000;', 'const SOFT_FALLBACK_TIMEOUT_MS = 25;')
+    .replace('const HARD_FETCH_TIMEOUT_MS = 15000;', 'const HARD_FETCH_TIMEOUT_MS = 500;');
+  let slowAborted = false;
+  let slowPhase: 'install' | 'slow' | 'offline' = 'install';
+  const slowListeners = new Map<string, Array<(ev: unknown) => void>>();
+  const slowBuckets = new Map<string, Map<string, Response>>();
+  const openSlowCache = (name: string) => {
+    let b = slowBuckets.get(name);
+    if (!b) {
+      b = new Map();
+      slowBuckets.set(name, b);
+    }
+    return {
+      async put(key: string | Request, res: Response) {
+        b!.set(typeof key === 'string' ? key : key.url, res.clone());
+      },
+      async match(key: string | Request) {
+        const found = b!.get(typeof key === 'string' ? key : key.url);
+        return found ? found.clone() : undefined;
+      },
+    };
+  };
+  vm.runInNewContext(
+    slowSwSource,
+    {
+      self: {
+        location: { origin: 'https://mac.example.ts.net' },
+        addEventListener(type: string, fn: (ev: unknown) => void) {
+          const arr = slowListeners.get(type) ?? [];
+          arr.push(fn);
+          slowListeners.set(type, arr);
+        },
+        skipWaiting: () => Promise.resolve(),
+        clients: { claim: () => Promise.resolve(), matchAll: () => Promise.resolve([]), openWindow: () => Promise.resolve(null) },
+        registration: { showNotification: () => Promise.resolve() },
+      },
+      caches: {
+        open: async (name: string) => openSlowCache(name),
+        keys: async () => Array.from(slowBuckets.keys()),
+        delete: async (name: string) => slowBuckets.delete(name),
+      },
+      fetch: async (url: string, init?: RequestInit) => {
+        const p = new URL(url).pathname;
+        if (slowPhase === 'offline') throw new TypeError('offline');
+        if (slowPhase === 'slow') {
+          await new Promise<void>((resolve, reject) => {
+            const onAbort = () => {
+              slowAborted = true;
+              reject(new Error('aborted'));
+            };
+            if (init?.signal?.aborted) return onAbort();
+            init?.signal?.addEventListener('abort', onAbort, { once: true });
+            setTimeout(() => {
+              init?.signal?.removeEventListener('abort', onAbort);
+              resolve();
+            }, 80);
+          });
+          return new Response('<html>UPDATED-AFTER-SLOW-DERP</html>', {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }
+        if (p === '/') return new Response('<html>INITIAL-CACHED</html>', { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
+        if (p === '/styles.css') return new Response('body{}', { status: 200, headers: { 'content-type': 'text/css; charset=utf-8' } });
+        if (p === '/app.js') return new Response('console.log(1)', { status: 200, headers: { 'content-type': 'application/javascript; charset=utf-8' } });
+        return new Response('', { status: 404 });
+      },
+      Request,
+      Response,
+      Headers,
+      URL,
+      URLSearchParams,
+      AbortController,
+      setTimeout,
+      clearTimeout,
+      Date,
+      Promise,
+      Set,
+      Map,
+      Error,
+    },
+    { filename: 'public/sw.js' }
+  );
+
+  // Install initial cache
+  const installWaits: Promise<unknown>[] = [];
+  for (const fn of slowListeners.get('install') ?? []) {
+    fn({ waitUntil: (p: Promise<unknown>) => installWaits.push(p) });
+  }
+  await Promise.all(installWaits);
+
+  // Slow fetch (>25ms soft timeout, <500ms hard timeout): returns cached immediately,
+  // does NOT abort network, and finishes updating cache in background waitUntil.
+  slowPhase = 'slow';
+  let slowResPromise: Promise<Response> | null = null;
+  const bgWaits: Promise<unknown>[] = [];
+  for (const fn of slowListeners.get('fetch') ?? []) {
+    fn({
+      request: { url: 'https://mac.example.ts.net/', method: 'GET' },
+      respondWith(p: Promise<Response>) {
+        slowResPromise = Promise.resolve(p);
+      },
+      waitUntil(p: Promise<unknown>) {
+        bgWaits.push(p);
+      },
+    });
+  }
+  const immediateRes = await slowResPromise!;
+  assert.equal(await immediateRes.text(), '<html>INITIAL-CACHED</html>');
+  await Promise.all(bgWaits);
+  assert.equal(slowAborted, false, 'slow DERP request must NOT be aborted at soft fallback timeout');
+
+  // Verify the background fetch refreshed the cache
+  slowPhase = 'offline';
+  let refreshedPromise: Promise<Response> | null = null;
+  for (const fn of slowListeners.get('fetch') ?? []) {
+    fn({
+      request: { url: 'https://mac.example.ts.net/', method: 'GET' },
+      respondWith(p: Promise<Response>) {
+        refreshedPromise = Promise.resolve(p);
+      },
+      waitUntil() {},
+    });
+  }
+  assert.equal(await (await refreshedPromise!).text(), '<html>UPDATED-AFTER-SLOW-DERP</html>');
 });
